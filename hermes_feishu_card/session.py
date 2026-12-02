@@ -723,7 +723,10 @@ class CardSession:
             self.context = dict(context) if isinstance(context, dict) else {}
             try:
                 self.duration = float(event.data.get("duration", 0.0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                self.duration = 0.0
+            if (isinstance(event.data.get("duration"), bool)
+                    or not math.isfinite(self.duration) or self.duration < 0):
                 self.duration = 0.0
             attachments = event.data.get("attachments", [])
             if not intentional_silence and not native_fallback and isinstance(attachments, list):

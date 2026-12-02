@@ -279,9 +279,12 @@ class FeishuClient:
             payload["uuid"] = delivery_uuid
 
         max_attempts = _SEND_MAX_ATTEMPTS if delivery_uuid is not None else 1
+        unknown_outcome = False
         for attempt_index in range(max_attempts):
+            send_started = False
             try:
                 token = await self._tenant_token()
+                send_started = True
                 if reply_to_message_id:
                     body = await self._request_json(
                         "POST",
@@ -324,12 +327,15 @@ class FeishuClient:
                     ),
                 )
             except FeishuAPIError as exc:
+                # A later rejection cannot rule out delivery by an earlier
+                # attempt whose acknowledgement was lost.
+                unknown_outcome = unknown_outcome or (send_started and exc.outcome == "unknown")
                 error = FeishuAPIError(
                     str(exc),
                     status_code=exc.status_code,
                     api_code=exc.api_code,
                     retryable=exc.retryable,
-                    outcome=exc.outcome,
+                    outcome="unknown" if unknown_outcome else "not_sent",
                     retry_after_seconds=exc.retry_after_seconds,
                     retry_count=attempt_index,
                 )

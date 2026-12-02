@@ -36,9 +36,9 @@ Hermes 原 runtime handle 和它的锁负责唯一执行选择及 consumed 状�
 
 ## callback 与原执行选择
 
-callback 输入解析后，server 在原锁内重查 owner/id/token/chat；身份拒绝先于 delivery_pending。检查到期状态和 runtime profile 后冻结 `RuntimeCallbackSnapshot`，锁外只调用一次既有 resolver。原 runtime handle 决定选择是否被消费。
+Hermes WebSocket 收到 `interaction.select` 时先按可信 Feishu 聊天类型执行 Hermes 原生准入。支持聊天元数据缓存的适配器遇到未确认类型时，同时核查私聊与群聊策略。callback 输入解析后，server 在原锁内重查 owner/id/token/chat；身份拒绝先于 delivery_pending。检查到期状态和 runtime profile 后冻结 `RuntimeCallbackSnapshot`，锁外只调用一次既有 resolver。原 runtime handle 决定选择是否被消费。
 
-resolver 返回后，server 再取同一锁，复核原对象与 fingerprint，并再次检查期限；随后按当时 `last_sequence + 1` 构造内部完成事件，以 `advance_sequence=False` 提交。callback 不能推进 Hermes `/events` 序号。响应卡在锁内保存，后台 PATCH 不延长原 callback 的提交事务。
+resolver 返回后，server 再取同一锁，复核原对象与 fingerprint，并再次检查期限；随后按当时 `last_sequence + 1` 构造内部完成事件，以 `advance_sequence=False` 提交到原 owner，保留 Hermes `/events` 的序号进度。响应卡在锁内保存，后台 PATCH 独立完成。
 
 需要敏感请求 proof 时，认证失败返回 401。输入解析失败返回 400；找不到匹配身份/profile 返回 404；投递占位、已完成、已过期或 resolver 后的 owner/fingerprint 变化返回 409；resolver 不可用返回 503 并保留原失败语义。成功返回 200 和结果卡。取消继续传播。HTTP 状态映射不授予执行权；resolver 不自动重试，callback response 丢失也不允许重放原请求来恢复授权。
 

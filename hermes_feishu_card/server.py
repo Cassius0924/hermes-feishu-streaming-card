@@ -7083,9 +7083,8 @@ async def _maybe_send_completion_notify(
         or session.sender_open_id_rejected
     ):
         return
-    # Synthetic turns (background-process completions, queue markers) carry a
-    # composite ["completion", ...] id and no requester: never send a completion
-    # notice for them, or a topic turn @s twice (in the topic and in the chat).
+    # Background callbacks reuse the originating route; only user ingress
+    # turns should produce a separate completion notification there.
     if _is_synthetic_turn(session):
         return
     if notify_config.get("placement", "message") == "card":
@@ -7104,7 +7103,11 @@ async def _maybe_send_completion_notify(
     session.completion_notify_state = "sending"
     duration_text = _format_duration(session.duration) if session.duration > 0 else ""
     suffix = f"（用时 {duration_text}）" if duration_text else ""
-    mention_open_id = await _completion_mention_open_id(client, session) if mention_enabled else ""
+    try:
+        mention_open_id = await _completion_mention_open_id(client, session) if mention_enabled else ""
+    except asyncio.CancelledError:
+        session.completion_notify_state = "idle"
+        raise
     mention_prefix = (
         f'<at user_id="{mention_open_id}"></at> ' if mention_open_id else ""
     )
@@ -7140,17 +7143,22 @@ async def _maybe_send_completion_notify(
             send_kwargs["reply_in_thread"] = True
         sent_message_id = await send_text(session.chat_id, text, **send_kwargs)
     except asyncio.CancelledError:
-        session.completion_notify_state = "idle"
+        session.completion_notify_state = "unknown"
         raise
     except Exception as exc:
-        session.completion_notify_state = "idle"
+        session.completion_notify_state = (
+            "not_sent" if isinstance(exc, FeishuAPIError) and exc.outcome == "not_sent"
+            else "unknown"
+        )
         logger.warning(
             "completion notify send failed: %s",
             exc.__class__.__name__,
         )
         return
-    if isinstance(sent_message_id, str) and sent_message_id:
-        _retire_restart_notices(app, notice_scope, notice_snapshot)
+    if not isinstance(sent_message_id, str) or not sent_message_id:
+        session.completion_notify_state = "unknown"
+        return
+    _retire_restart_notices(app, notice_scope, notice_snapshot)
     session.completion_notify_state = "sent"
     logger.info(
         "completion notify sent (sender_hash=%s session_hash=%s)",
@@ -7160,9 +7168,9 @@ async def _maybe_send_completion_notify(
 
 
 def _is_synthetic_turn(session: CardSession) -> bool:
-    """Queue/process-completion turns carry a JSON-array id, not a Feishu one."""
+    """Recognize the composite and HFC-generated internal turn identities."""
     message_id = session.message_id
-    return isinstance(message_id, str) and message_id.lstrip().startswith("[")
+    return isinstance(message_id, str) and message_id.lstrip().startswith(("[", "hfc-internal:"))
 
 
 async def _completion_mention_open_id(client: Any, session: CardSession) -> str:

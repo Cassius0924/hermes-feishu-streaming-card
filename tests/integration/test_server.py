@@ -8953,7 +8953,7 @@ async def test_completion_notify_preserves_reply_in_thread_without_thread_id(
         await test_client.close()
 
 
-async def test_completion_notify_rejects_spoofed_sender_and_failed_send_is_retryable(
+async def test_completion_notify_rejects_spoofed_sender_and_preserves_unknown_send(
     tmp_path,
 ):
     feishu_client = FakeFeishuClient()
@@ -9007,7 +9007,7 @@ async def test_completion_notify_rejects_spoofed_sender_and_failed_send_is_retry
             ),
         )
         assert feishu_client.texts == []
-        assert app[SESSIONS_KEY]["hermes-message-2"].completion_notify_state == "idle"
+        assert app[SESSIONS_KEY]["hermes-message-2"].completion_notify_state == "unknown"
     finally:
         await test_client.close()
 

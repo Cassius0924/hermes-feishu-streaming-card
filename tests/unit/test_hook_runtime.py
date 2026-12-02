@@ -6844,7 +6844,7 @@ def test_feishu_command_card_action_resolves_native_model_picker(monkeypatch):
 
     assert elapsed < 0.1
     assert selected == []
-    assert "model-1" in adapter._hfc_model_picker_state
+    assert "model-1" not in adapter._hfc_model_picker_state
     assert adapter.updated is None
     assert response.card.type == "raw"
     card = response.card.data
@@ -6912,12 +6912,7 @@ def test_model_picker_background_fallback_preserves_action_metadata():
         "hfc_choice": json.dumps({"provider": "openrouter", "model": "gpt-5"}),
     }
 
-    hook_runtime._hfc_switch_model_background_task(
-        adapter,
-        data,
-        action_value,
-        "om_picker",
-    )
+    hook_runtime._hfc_handle_native_model_action(adapter, data, action_value)
     asyncio.run(adapter.submitted.pop())
 
     assert len(adapter.sent) == 1
@@ -11805,6 +11800,7 @@ def test_interaction_select_forwards_to_sidecar_and_returns_card(monkeypatch):
 
     class DummyFeishuAdapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
         def __init__(self):
             self._loop = object()
@@ -11885,6 +11881,7 @@ def test_interaction_select_schema2_card_returns_success_toast(monkeypatch):
 
     class DummyFeishuAdapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
     DummyFeishuAdapter.__module__ = hook_runtime.__name__
     monkeypatch.setattr(
@@ -12010,6 +12007,7 @@ def test_interaction_select_retries_fast_transient_disconnect_within_one_budget(
 
     class DummyFeishuAdapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
         def _on_card_action_trigger(self, data):
             raise AssertionError("interaction.select must stay inside HFC")
@@ -12071,6 +12069,7 @@ def test_interaction_select_never_retries_http_or_propagates_application_error(
 
     class DummyFeishuAdapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
         def _on_card_action_trigger(self, data):
             raise AssertionError("interaction.select must stay inside HFC")
@@ -12750,6 +12749,7 @@ def test_interaction_select_rejection_shows_safe_feedback(monkeypatch, status, e
 
     class DummyFeishuAdapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
         def _on_card_action_trigger(self, data):
             raise AssertionError("interaction.select should be handled by HFC")
@@ -12828,6 +12828,7 @@ async def test_stale_bound_card_action_callback_forwards_interaction_select(monk
 
     class DummyFeishuAdapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
         def __init__(self):
             self._loop = asyncio.get_running_loop()

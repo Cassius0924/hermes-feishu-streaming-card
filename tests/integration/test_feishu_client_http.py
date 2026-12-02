@@ -652,7 +652,7 @@ async def test_send_card_delivery_classifies_http_failures(
     assert "oc_private" not in str(error)
 
 
-async def test_send_card_delivery_network_failure_is_safe_and_unknown(unused_tcp_port):
+async def test_send_card_delivery_auth_connection_failure_proves_not_sent(unused_tcp_port):
     client = FeishuClient(
         FeishuClientConfig(
             app_id="cli_test",
@@ -671,7 +671,8 @@ async def test_send_card_delivery_network_failure_is_safe_and_unknown(unused_tcp
 
     error = exc_info.value
     assert error.retryable is True
-    assert error.outcome == "unknown"
+    assert error.outcome == "not_sent"
+    assert error.retry_count == 2
     assert str(error).startswith("Feishu API request failed: ")
     assert str(error).endswith("Error")
     assert str(unused_tcp_port) not in str(error)

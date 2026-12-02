@@ -1192,7 +1192,7 @@ def test_installed_ws_interaction_select_suppresses_schema2_callback_card(monkey
         lambda url, payload, timeout: posted.append(payload)
         or {"ok": True, "card": {"schema": "2.0"}},
     )
-    adapter = _installed_action_adapter(allowed=False)
+    adapter = _installed_action_adapter()
 
     response = adapter._on_card_action_trigger(
         _card_action_data(
@@ -1206,7 +1206,7 @@ def test_installed_ws_interaction_select_suppresses_schema2_callback_card(monkey
         )
     )
 
-    assert adapter.allowed == []
+    assert adapter.allowed == [("ou_operator", "oc_group", False)]
     assert adapter.native_actions == []
     assert posted[0]["event"]["action"]["value"]["hfc_action"] == "interaction.select"
     assert response.card is None

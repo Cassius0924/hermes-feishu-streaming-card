@@ -343,6 +343,7 @@ _FALLBACK_LIFECYCLE_COUNTS: dict[tuple[str, str], int] = {}
 _AMBIGUOUS_TERMINAL = object()
 _SEND_LOCKS: dict[tuple[int, str, str], asyncio.Lock] = {}
 _SEND_LOCKS_GUARD = threading.Lock()
+_PICKER_STATE_GUARD = threading.Lock()
 _POST_FAILED = object()
 _PENDING_DELTAS: dict[tuple[int, str, str, str, str], _PendingDelta] = {}
 _PENDING_DELTAS_LOCK = threading.Lock()
@@ -5768,13 +5769,10 @@ async def _hfc_send_plain_notice(
                 chat_id, text, metadata, result, reply_to=reply_to,
                 generated_restart_notice=(text == _HFC_GATEWAY_ONLINE_TEXT),
             )
-            return result
-        return _send_result(False, error="delivery_disposition=native")
+        return result
     except Exception as exc:
-        # `delivery_disposition=native` is the callers' signal to fall back to the core's own text
-        # send, so a failed plain send degrades to the original wording rather than a lost notice.
-        _hfc_warn(f"plain notice send failed: {_hfc_exception_summary(exc)}")
-        return _send_result(False, error="delivery_disposition=native")
+        _hfc_warn(f"plain notice send failed: {type(exc).__name__}")
+        return _send_result(False, error="delivery_outcome=unknown")
 
 
 async def _hfc_send_system_notice_card(
@@ -5862,19 +5860,17 @@ async def _hfc_send_system_notice_card(
             )
             if _hfc_notice_post_applied(post_result):
                 return _send_result(True, message_id=payload["message_id"])
+            outcome = _hfc_notice_delivery_outcome(post_result)
             if not (
                 isinstance(post_result, dict)
                 and post_result.get("ok") is True
                 and post_result.get("applied") is False
-                and "delivery" not in post_result
                 and "disposition" not in post_result
+                and ("delivery" not in post_result or outcome == "not_sent")
             ):
                 return _send_result(
                     False,
-                    error=(
-                        "delivery_outcome="
-                        + _hfc_notice_delivery_outcome(post_result)
-                    ),
+                    error="delivery_outcome=" + outcome,
                 )
 
         independent_message_id = (
@@ -7210,6 +7206,9 @@ async def _hfc_edit_message_with_system_notice_card(self: Any, *args: Any, **kwa
             )
             if getattr(notice_result, "success", False):
                 return notice_result
+            if (getattr(notice_result, "error", None) != "delivery_disposition=native"
+                    and _hfc_send_result_delivery_outcome(notice_result) == "unknown"):
+                return notice_result
     if callable(original):
         forwarded_kwargs = dict(kwargs)
         try:
@@ -7284,6 +7283,9 @@ async def _hfc_try_platform_notice_card(runner: Any, source: Any, content: str) 
             notice=notice,
             notice_context=notice_context,
         )
+    except Exception as exc:
+        _hfc_warn(f"system notice delivery failed: {type(exc).__name__}")
+        return _send_result(False, error="delivery_outcome=unknown")
     finally:
         _HFC_FEISHU_NOTICE_CONTEXT.reset(token)
 
@@ -7577,11 +7579,7 @@ async def _hfc_send_native_model_picker(
         f"{_hfc_log_reference('picker', picker_id)} "
         f"{_hfc_log_reference('message', message_id)}"
     )
-    state = getattr(self, "_hfc_model_picker_state", None)
-    if not isinstance(state, dict):
-        state = {}
-        setattr(self, "_hfc_model_picker_state", state)
-    state[picker_id] = {
+    item = {
         **_hfc_pending_command_identity(str(chat_id or "")),
         "chat_id": str(chat_id or ""),
         "bot_app_id": str(getattr(self, "_app_id", "") or "").strip(),
@@ -7593,6 +7591,12 @@ async def _hfc_send_native_model_picker(
         "current_model": str(current_model or ""),
         "selected_provider": "",
     }
+    with _PICKER_STATE_GUARD:
+        state = getattr(self, "_hfc_model_picker_state", None)
+        if not isinstance(state, dict):
+            state = {}
+            setattr(self, "_hfc_model_picker_state", state)
+        state[picker_id] = item
     return _send_result(True, message_id=message_id)
 
 
@@ -7694,11 +7698,7 @@ async def _hfc_send_native_resume_picker(
         )
 
     source = getattr(event, "source", None)
-    state = getattr(self, "_hfc_resume_picker_state", None)
-    if not isinstance(state, dict):
-        state = {}
-        setattr(self, "_hfc_resume_picker_state", state)
-    state[picker_id] = {
+    item = {
         "allowed_session_ids": {option["value"] for option in options},
         "chat_id": str(chat_id or ""),
         "chat_type": str(getattr(source, "chat_type", "") or "").lower(),
@@ -7709,6 +7709,12 @@ async def _hfc_send_native_resume_picker(
         "original_handler": original_handler,
         "expires_at": time.time() + 300,
     }
+    with _PICKER_STATE_GUARD:
+        state = getattr(self, "_hfc_resume_picker_state", None)
+        if not isinstance(state, dict):
+            state = {}
+            setattr(self, "_hfc_resume_picker_state", state)
+        state[picker_id] = item
     _hfc_info(
         "send_resume_picker stored "
         f"{_hfc_log_reference('picker', picker_id)} "
@@ -7816,9 +7822,10 @@ def _hfc_pending_command_identity(chat_id: str) -> dict[str, Any]:
 
 def _hfc_card_operator_allowed(
     adapter: Any, data: Any, chat_id: str, *, pending: dict[str, Any] | None = None,
+    require_policy: bool = False,
 ) -> bool:
     open_id = _hfc_action_open_id(data)
-    if not open_id:
+    if not open_id.strip():
         return False
     if isinstance(pending, dict):
         chat_type = str(pending.get("chat_type") or "").strip().lower()
@@ -7837,20 +7844,27 @@ def _hfc_card_operator_allowed(
     # validates the token, actor, route, expiry and original permission handle.
     cache = getattr(adapter, "_chat_info_cache", None)
     info = cache.get(chat_id) if isinstance(cache, dict) else None
-    if pending is None and isinstance(info, dict) and info.get("raw_type") == "p2p":
+    verified_dm = pending is None and isinstance(info, dict) and info.get("raw_type") == "p2p"
+    verified_group = isinstance(info, dict) and info.get("type") in ("group", "forum")
+    if verified_dm or (require_policy and isinstance(cache, dict) and not verified_group):
         admit = getattr(adapter, "_admit", None)
         if not callable(admit) or _hfc_action_chat_id(data) != chat_id:
             return False
         try:
-            return admit(
+            if admit(
                 SimpleNamespace(sender_id=sender_id, sender_type="user"),
                 SimpleNamespace(chat_id=chat_id, chat_type="p2p", mentions=[]),
-            ) is None
+            ) is not None:
+                return False
         except Exception:
             return False
+        if verified_dm:
+            return True
+        # An uncached chat may be a DM or a group. Both policies must admit
+        # the actor until Feishu metadata identifies which one applies.
     allow_group_message = getattr(adapter, "_allow_group_message", None)
     if not callable(allow_group_message):
-        return True
+        return not require_policy
     try:
         try:
             return bool(allow_group_message(sender_id, chat_id, is_bot=False))
@@ -8026,8 +8040,11 @@ def _hfc_prepare_native_resume_action(
     item = state.get(picker_id)
     if not isinstance(item, dict):
         return None
-    if float(item.get("expires_at") or 0) <= time.time():
-        state.pop(picker_id, None)
+    expires_at = float(item.get("expires_at") or 0)
+    if expires_at <= time.time():
+        with _PICKER_STATE_GUARD:
+            if state.get(picker_id) is item:
+                del state[picker_id]
         return None
     chat_id = _hfc_action_chat_id(data)
     expected_chat_id = str(item.get("chat_id") or "")
@@ -8047,9 +8064,17 @@ def _hfc_prepare_native_resume_action(
         return None
     if choice not in {str(value) for value in allowed}:
         return None
-    state.pop(picker_id, None)
+    with _PICKER_STATE_GUARD:
+        if (
+            getattr(adapter, "_hfc_resume_picker_state", None) is not state
+            or state.get(picker_id) is not item
+            or expires_at <= time.time()
+        ):
+            return None
+        del state[picker_id]
     return {
         "loop": loop,
+        "state": state,
         "picker_id": picker_id,
         "item": item,
         "choice": choice,
@@ -8671,6 +8696,9 @@ def _hfc_handle_interaction_select_action(
         return _hfc_interaction_failure_response(adapter)
 
     chat_id = _hfc_action_chat_id(data)
+    if not chat_id.strip() or not _hfc_card_operator_allowed(adapter, data, chat_id, require_policy=True):
+        _hfc_warn("card_action_admission_rejected: interaction.select")
+        return _hfc_interaction_failure_response(adapter)
     open_id = _hfc_action_open_id(data)
     operator_name = ""
     event_obj = getattr(data, "event", None)
@@ -9090,6 +9118,39 @@ def _hfc_invalid_model_picker_card() -> dict[str, Any]:
     )
 
 
+def _hfc_claim_model_picker(
+    adapter: Any, prepared: dict[str, Any], selected: tuple[str, str] | None = None,
+) -> bool:
+    state, picker_id = prepared["state"], prepared["picker_id"]
+    item = prepared["item"]
+    with _PICKER_STATE_GUARD:
+        if (
+            getattr(adapter, "_hfc_model_picker_state", None) is not state
+            or state.get(picker_id) is not item
+        ):
+            return False
+        # The provider view can change between validating and consuming a choice
+        # when a navigation callback runs on another SDK thread.
+        if selected is not None and not _hfc_model_picker_choice_allowed(item, *selected):
+            return False
+        del state[picker_id]
+        return True
+
+
+def _hfc_set_model_picker_provider(
+    adapter: Any, prepared: dict[str, Any], provider_slug: str,
+) -> bool:
+    state, picker_id, item = prepared["state"], prepared["picker_id"], prepared["item"]
+    with _PICKER_STATE_GUARD:
+        if (
+            getattr(adapter, "_hfc_model_picker_state", None) is not state
+            or state.get(picker_id) is not item
+        ):
+            return False
+        item["selected_provider"] = provider_slug
+        return True
+
+
 def _hfc_resolve_native_model_action(
     adapter: Any,
     data: Any,
@@ -9112,6 +9173,8 @@ def _hfc_resolve_native_model_action(
             _hfc_invalid_model_picker_card(),
             str(item.get("message_id") or ""),
         )
+    if not _hfc_claim_model_picker(adapter, prepared, selected):
+        return None
     callback = item.get("on_model_selected")
     try:
         if callback is None:
@@ -9126,9 +9189,8 @@ def _hfc_resolve_native_model_action(
                 prepared["loop"],
             )
             result = future.result(timeout=30)
-    except Exception as exc:
-        result = f"模型切换失败：{exc}"
-    prepared["state"].pop(prepared["picker_id"], None)
+    except Exception:
+        return _hfc_model_switch_failure(item)
     return (
         _hfc_command_result_card(
             title="模型已更新",
@@ -9161,6 +9223,27 @@ async def _hfc_resolve_native_model_action_async(
             _hfc_invalid_model_picker_card(),
             str(item.get("message_id") or ""),
         )
+    if not _hfc_claim_model_picker(adapter, prepared, selected):
+        return None
+    return await _hfc_apply_model_choice(prepared, selected)
+
+
+def _hfc_model_switch_failure(item: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    return (
+        _hfc_command_result_card(
+            title="模型切换失败",
+            content="模型切换未获确认，请检查当前模型后重试。",
+            template="red",
+        ),
+        str(item.get("message_id") or ""),
+    )
+
+
+async def _hfc_apply_model_choice(
+    prepared: dict[str, Any], selected: tuple[str, str],
+) -> tuple[dict[str, Any], str]:
+    item = prepared["item"]
+    provider_slug, model_id = selected
     callback = item.get("on_model_selected")
     try:
         if callback is None:
@@ -9171,9 +9254,8 @@ async def _hfc_resolve_native_model_action_async(
                 model_id,
                 provider_slug,
             )
-    except Exception as exc:
-        result = f"模型切换失败：{exc}"
-    prepared["state"].pop(prepared["picker_id"], None)
+    except Exception:
+        return _hfc_model_switch_failure(item)
     return (
         _hfc_command_result_card(
             title="模型已更新",
@@ -9184,7 +9266,9 @@ async def _hfc_resolve_native_model_action_async(
     )
 
 
-def _hfc_switch_model_background_task(adapter: Any, data: Any, action_value: dict[str, Any], message_id: str) -> None:
+def _hfc_switch_model_background_task(
+    adapter: Any, data: Any, prepared: dict[str, Any], selected: tuple[str, str],
+) -> bool:
     """Run the real model switch off the callback path.
 
     The synchronous card-action callback must return within Feishu's callback
@@ -9197,18 +9281,13 @@ def _hfc_switch_model_background_task(adapter: Any, data: Any, action_value: dic
     updated.
     """
     async def _run() -> None:
-        resolved = await _hfc_resolve_native_model_action_async(adapter, data, action_value)
-        if resolved is None:
-            _hfc_info("background model_picker ignored: unresolved")
-            return
-        card, resolved_message_id = resolved
-        target_message_id = resolved_message_id or message_id
-        if target_message_id and await _hfc_update_native_command_card(
-            adapter, target_message_id, card
+        card, message_id = await _hfc_apply_model_choice(prepared, selected)
+        if message_id and await _hfc_update_native_command_card(
+            adapter, message_id, card
         ):
             _hfc_info("background model switch: original card updated")
             return
-        chat_id = _hfc_action_chat_id(data)
+        chat_id = prepared["expected_chat_id"] or prepared["chat_id"]
         if not chat_id:
             _hfc_warn("background model switch: cannot determine chat_id for result card")
             return
@@ -9217,36 +9296,23 @@ def _hfc_switch_model_background_task(adapter: Any, data: Any, action_value: dic
             return
         metadata = _hfc_action_metadata(data)
         try:
-            await adapter._feishu_send_with_retry(
+            response = await adapter._feishu_send_with_retry(
                 chat_id=chat_id,
                 msg_type="interactive",
                 payload=serialize_card_for_delivery(card),
                 reply_to=message_id or None,
                 metadata=metadata,
             )
-            _hfc_info("background model switch: result card sent")
+            success, _ = _hfc_feishu_send_success(response)
+            if success:
+                _hfc_info("background model switch: result card sent")
+            else:
+                _hfc_warn("background model switch: result card unconfirmed")
         except Exception as exc:
             _hfc_warn(
                 "background model switch: direct send failed: "
-                f"{_hfc_exception_summary(exc)}"
+                f"{type(exc).__name__}"
             )
-            # Fallback: reuse the well-tested native command result card sender
-            # (it passes metadata correctly and handles reply threading).
-            try:
-                await _hfc_send_native_command_result_card(
-                    adapter,
-                    chat_id=chat_id,
-                    content=str(card.get("elements", [{}])[0].get("content", "") or ""),
-                    reply_to=message_id or None,
-                    metadata=metadata,
-                    context={"command": "model"},
-                )
-                _hfc_info("background model switch: result card sent (fallback)")
-            except Exception as exc2:
-                _hfc_warn(
-                    "background model switch: fallback send failed: "
-                    f"{_hfc_exception_summary(exc2)}"
-                )
 
     loop = getattr(adapter, "_loop", None)
     submit = getattr(adapter, "_submit_on_loop", None)
@@ -9257,7 +9323,7 @@ def _hfc_switch_model_background_task(adapter: Any, data: Any, action_value: dic
             submitted = bool(submit(loop, coroutine))
             if not submitted:
                 _hfc_warn("background model switch schedule failed")
-            return
+            return submitted
         except Exception as exc:
             _hfc_warn(
                 "background model switch schedule failed: "
@@ -9266,6 +9332,7 @@ def _hfc_switch_model_background_task(adapter: Any, data: Any, action_value: dic
         finally:
             if not submitted:
                 coroutine.close()
+    return False
 
 
 def _hfc_handle_native_model_action(
@@ -9283,7 +9350,8 @@ def _hfc_handle_native_model_action(
     picker_id = prepared["picker_id"]
     navigation = prepared["navigation"]
     if navigation == "cancel":
-        prepared["state"].pop(picker_id, None)
+        if not _hfc_claim_model_picker(adapter, prepared):
+            return _hfc_empty_feishu_callback_response(adapter)
         card = _hfc_command_result_card(
             title="模型选择已取消",
             content="当前模型未更改。",
@@ -9291,7 +9359,8 @@ def _hfc_handle_native_model_action(
         )
         return _hfc_raw_feishu_callback_response(adapter, card)
     if navigation == "back":
-        item["selected_provider"] = ""
+        if not _hfc_set_model_picker_provider(adapter, prepared, ""):
+            return _hfc_empty_feishu_callback_response(adapter)
         card = _hfc_model_picker_card_from_state(picker_id, item)
         if card is None:
             card = _hfc_invalid_model_picker_card()
@@ -9313,7 +9382,8 @@ def _hfc_handle_native_model_action(
                 adapter, _hfc_invalid_model_picker_card()
             )
         provider_slug = str(provider.get("slug") or "").strip()
-        item["selected_provider"] = provider_slug
+        if not _hfc_set_model_picker_provider(adapter, prepared, provider_slug):
+            return _hfc_empty_feishu_callback_response(adapter)
         card = _hfc_model_picker_card_from_state(
             picker_id,
             item,
@@ -9323,7 +9393,6 @@ def _hfc_handle_native_model_action(
             card = _hfc_invalid_model_picker_card()
         return _hfc_raw_feishu_callback_response(adapter, card)
 
-    message_id = str(item.get("message_id") or "")
     # Parse the model choice properly — prepared["choice"] is a raw JSON string
     # like '{"provider":"zai","model":"glm-5.2"}', not a "provider/model" path.
     parsed = _parse_model_picker_choice(prepared["choice"])
@@ -9337,14 +9406,18 @@ def _hfc_handle_native_model_action(
             adapter, _hfc_invalid_model_picker_card()
         )
 
-    # FIX-3: acknowledge the click immediately with a "switching" card and run
-    # the real (potentially slow) switch off the callback path.
+    if not _hfc_claim_model_picker(adapter, prepared, parsed):
+        return _hfc_empty_feishu_callback_response(adapter)
+    if not _hfc_switch_model_background_task(adapter, data, prepared, parsed):
+        with _PICKER_STATE_GUARD:
+            if getattr(adapter, "_hfc_model_picker_state", None) is prepared["state"]:
+                prepared["state"].setdefault(picker_id, item)
+        return _hfc_interaction_failure_response(adapter)
     switching_card = _hfc_command_result_card(
         title="模型切换中",
         content=f"正在切换到 `{provider_slug}/{model_id}` …",
         template="blue",
     )
-    _hfc_switch_model_background_task(adapter, data, action_value, message_id)
     return _hfc_raw_feishu_callback_response(adapter, switching_card)
 
 
@@ -9363,7 +9436,7 @@ def _hfc_resume_picker_background_task(
     adapter: Any,
     data: Any,
     prepared: dict[str, Any],
-) -> None:
+) -> bool:
     async def _run() -> None:
         item = prepared["item"]
         runner = item.get("runner")
@@ -9381,10 +9454,10 @@ def _hfc_resume_picker_background_task(
                 resume_event.text = f"/resume {prepared['choice']}"
                 result = await original_handler(runner, resume_event)
                 card = _hfc_resume_result_card(result)
-            except Exception as exc:
+            except Exception:
                 card = _hfc_command_result_card(
                     title="会话恢复失败",
-                    content=f"请重新发送 `/resume`。\n\n{exc.__class__.__name__}: {exc}",
+                    content="会话恢复未获确认，请检查当前会话后再使用 `/resume`。",
                     template="red",
                 )
 
@@ -9415,23 +9488,23 @@ def _hfc_resume_picker_background_task(
 
     loop = prepared["loop"]
     submit = getattr(adapter, "_submit_on_loop", None)
-    if not callable(submit):
-        _hfc_warn("background resume schedule failed: submit helper unavailable")
-        return
-    coroutine = _run()
-    submitted = False
-    try:
-        submitted = bool(submit(loop, coroutine))
-        if not submitted:
-            _hfc_warn("background resume schedule failed")
-    except Exception as exc:
-        _hfc_warn(
-            "background resume schedule failed: "
-            f"{_hfc_exception_summary(exc)}"
-        )
-    finally:
-        if not submitted:
-            coroutine.close()
+    if callable(submit):
+        coroutine = _run()
+        submitted = False
+        try:
+            submitted = bool(submit(loop, coroutine))
+            if submitted:
+                return True
+        except Exception as exc:
+            _hfc_warn(f"background resume schedule failed: {type(exc).__name__}")
+        finally:
+            if not submitted:
+                coroutine.close()
+    with _PICKER_STATE_GUARD:
+        state = prepared["state"]
+        if getattr(adapter, "_hfc_resume_picker_state", None) is state:
+            state.setdefault(prepared["picker_id"], prepared["item"])
+    return False
 
 
 def _hfc_handle_native_resume_action(
@@ -9450,12 +9523,13 @@ def _hfc_handle_native_resume_action(
                 template="red",
             ),
         )
+    if not _hfc_resume_picker_background_task(adapter, data, prepared):
+        return _hfc_interaction_failure_response(adapter)
     switching_card = _hfc_command_result_card(
         title="会话恢复中",
         content="正在恢复所选会话…",
         template="blue",
     )
-    _hfc_resume_picker_background_task(adapter, data, prepared)
     return _hfc_raw_feishu_callback_response(adapter, switching_card)
 
 

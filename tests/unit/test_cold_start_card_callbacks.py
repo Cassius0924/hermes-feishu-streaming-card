@@ -27,6 +27,7 @@ def make_adapter(handler_factory=None):
     # Each test gets a fresh class: installation mutates adapter methods.
     class Adapter:
         name = "feishu"
+        _allow_group_message = staticmethod(lambda *args, **kwargs: True)
 
         def __init__(self):
             self.native_calls = []
