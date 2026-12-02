@@ -5,7 +5,7 @@ import pytest
 
 from hermes_feishu_card import server
 from hermes_feishu_card.terminal_delivery import (
-    TerminalDeliveryPlan, TerminalTarget, deliver_terminal,
+    CardPatchResult, TerminalDeliveryPlan, TerminalTarget, deliver_terminal,
 )
 
 
@@ -18,12 +18,12 @@ async def test_backoff_generation_change_must_not_patch_obsolete_owner(monkeypat
     async def simulated_update(app, message_id, card, bot_id, *, is_current=None, **kwargs):
         calls.append((message_id, is_current, owner.generation))
         if is_current is not None and not is_current():
-            return False
+            return CardPatchResult("not_sent")
         if len(calls) == 1:
-            return False
+            return CardPatchResult("not_sent", True)
         if owner.generation != accepted_generation:
             obsolete_writes.append(message_id)
-        return True
+        return CardPatchResult("delivered")
 
     async def advance_generation_during_backoff(delay):
         owner.generation = 2
@@ -32,7 +32,7 @@ async def test_backoff_generation_change_must_not_patch_obsolete_owner(monkeypat
         async def recover(self, plan):
             pytest.fail("Superseded owner must not start recovery")
 
-    monkeypatch.setattr(server, "_update_card_for_app", simulated_update)
+    monkeypatch.setattr(server, "_update_card_with_result", simulated_update)
     monkeypatch.setattr(server.asyncio, "sleep", advance_generation_during_backoff)
     plan = TerminalDeliveryPlan(
         TerminalTarget("synthetic-turn", "om_synthetic", "oc_synthetic", None,
@@ -62,14 +62,14 @@ async def test_retry_rechecks_owner_after_failed_network_update(monkeypatch):
     async def fail_and_replace_owner(app, message_id, card, bot_id, *, is_current=None):
         calls.append((message_id, is_current))
         owner.generation = 2
-        return False
+        return CardPatchResult("not_sent", True)
 
-    monkeypatch.setattr(server, "_update_card_for_app", fail_and_replace_owner)
+    monkeypatch.setattr(server, "_update_card_with_result", fail_and_replace_owner)
     monkeypatch.setattr(server.asyncio, "sleep", record_delay)
     updated = await server._retry_terminal_update({}, "om_synthetic", {}, None, current)
     assert calls == [("om_synthetic", current)]
     assert delays == [1.0]
-    assert not updated
+    assert updated.outcome == "not_sent"
 
 
 @pytest.mark.parametrize("event,notice_failures", [("system.notice", 1), ("message.completed", 0)])
@@ -90,6 +90,7 @@ async def test_terminal_notice_patch_preserves_failure_metrics(monkeypatch, even
     )
     owner = server.CardSession("conversation", "synthetic-turn", "oc_synthetic")
     transport = server._AppTerminalTransport(app, owner, replay=False)
-    assert not await transport.patch(plan, is_current=lambda: True)
+    result = await transport.patch(plan, is_current=lambda: True)
+    assert result.outcome == "unknown"
     assert metrics.feishu_update_failures == server.UPDATE_MAX_ATTEMPTS
     assert metrics.notice_update_failures == notice_failures

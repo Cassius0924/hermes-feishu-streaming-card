@@ -39,6 +39,7 @@ from .config_snapshot import (
     config_path_identity, loaded_reading_values, scope_identity,
 )
 from .terminal_delivery import (
+    CardPatchResult,
     TerminalDeliveryPlan, TerminalTarget, deliver_terminal,
 )
 from .delivery_policy import (
@@ -318,6 +319,8 @@ OPERATIONS_MUTATIONS_STOPPING_KEY = web.AppKey("operations_mutations_stopping", 
 OPERATIONS_PUBLISH_LOCKS_KEY = web.AppKey("operations_publish_locks", dict)
 OPERATIONS_PUBLISH_LOCKS_GUARD_KEY = web.AppKey("operations_publish_locks_guard", Any)
 FLUSH_CONTROLLERS_KEY = web.AppKey("flush_controllers", dict)
+CARD_FLUSH_TASKS_KEY = web.AppKey("card_flush_tasks", set)
+CARD_RETIREMENT_OWNERS_KEY = web.AppKey("card_retirement_owners", set)
 CARD_ANIMATION_TASKS_KEY = web.AppKey("card_animation_tasks", dict)
 CLEANUP_TASK_KEY = web.AppKey("cleanup_task", asyncio.Task)
 NATIVE_HANDOFF_STORE_KEY = web.AppKey(
@@ -333,8 +336,11 @@ EVENT_ID_FENCE_KEY = web.AppKey("event_id_fence", object)
 EVENT_ID_FENCE_MAX_ENTRIES = 4096
 EVENT_ID_FENCE_TTL_SECONDS = LEGACY_TERMINAL_RECEIPT_TTL_SECONDS
 EVENT_ID_FENCE_WAIT_SECONDS = 30.0
+EVENT_BODY_TIMEOUT_SECONDS = 10.0
+EVENT_LOCK_WAIT_SECONDS = 30.0
 _CONFIRMED_LEGACY_TERMINAL = {"ok": True, "applied": True, "delivery": {"outcome": "delivered"}}
 UPDATE_MAX_ATTEMPTS = 3
+UPDATE_MAX_RETRY_AFTER_SECONDS = 2.0
 UPDATE_MIN_INTERVAL_SECONDS = 0.2
 CARD_ANIMATION_INTERVAL_SECONDS = 0.8
 CARD_ANIMATION_MAX_UPDATES = 15
@@ -504,7 +510,9 @@ class EventIdFence:
                 return
             self.entries.pop(event_id, None)
             if not entry.future.done():
-                entry.future.set_result((503, {"ok": False, "error": "event unavailable"}))
+                entry.future.set_result((503, {
+                    "ok": False, "error": "event unavailable", "retryable": True,
+                }))
 
     def replay_response(self, entry: EventIdFenceEntry) -> web.Response:
         assert entry.response_status is not None
@@ -618,7 +626,8 @@ def create_app(
     )
     if event_auth_required and not valid_transport_root:
         raise ValueError("event authentication requires a private transport root")
-    app = web.Application()
+    # A rejected partial upload must release its connection after the response.
+    app = web.Application(handler_args={"lingering_time": 0.0})
     card_config = merge_card_config({}, card_config)
     app[FEISHU_CLIENT_KEY] = feishu_client
     app[SESSIONS_KEY] = {}
@@ -681,6 +690,8 @@ def create_app(
     app[MESSAGE_LOCK_USERS_KEY] = {}
     app[RUNTIME_INTERACTION_RESERVATIONS_KEY] = {}
     app[FLUSH_CONTROLLERS_KEY] = {}
+    app[CARD_FLUSH_TASKS_KEY] = set()
+    app[CARD_RETIREMENT_OWNERS_KEY] = set()
     app[CARD_ANIMATION_TASKS_KEY] = {}
     app[HEARTBEAT_RECALL_TASKS_KEY] = {}
     app[EPHEMERAL_RECALL_TASKS_KEY] = {}
@@ -793,6 +804,7 @@ def create_app(
     app.on_startup.append(_start_runtime_integrity_monitor)
     app.on_cleanup.append(_stop_operations_diagnostics)
     app.on_cleanup.append(_stop_card_animations)
+    app.on_cleanup.append(_stop_card_flushes)
     app.on_cleanup.append(_stop_heartbeat_recalls)
     app.on_cleanup.append(_stop_ephemeral_recalls)
     app.on_cleanup.append(_stop_native_handoff_repairs)
@@ -890,6 +902,16 @@ async def _stop_card_animations(app: web.Application) -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     app[CARD_ANIMATION_TASKS_KEY].clear()
+
+
+async def _stop_card_flushes(app: web.Application) -> None:
+    tasks = app[CARD_FLUSH_TASKS_KEY]
+    while tasks:
+        active = tuple(tasks)
+        tasks.difference_update(active)
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
 
 
 async def _stop_native_handoff_repairs(app: web.Application) -> None:
@@ -3717,27 +3739,32 @@ def _policy_decision(
     return decision
 
 
+class _EventOwnerLockTimeout(Exception):
+    pass
+
+
 @asynccontextmanager
 async def _event_owner_lock(app, event):
-    locks = app[MESSAGE_LOCKS_KEY]
-    users = app[MESSAGE_LOCK_USERS_KEY]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + EVENT_LOCK_WAIT_SECONDS
     while True:
         key = _resolve_session_key(app, event)
-        lock = locks.setdefault(key, asyncio.Lock())
-        users[key] = users.get(key, 0) + 1
+        lock = _retain_message_lock(app, key)
         try:
-            async with lock:
-                # The previous owner may have finished or a new turn may have
-                # claimed the quote while this request waited.
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=deadline - loop.time())
+            except asyncio.TimeoutError as exc:
+                raise _EventOwnerLockTimeout from exc
+            try:
+                # An alias can move to a new owner while the request is queued.
                 if key != _resolve_session_key(app, event):
                     continue
                 yield key
                 return
+            finally:
+                lock.release()
         finally:
-            users[key] -= 1
-            if not users[key]:
-                users.pop(key)
-                cleanup_orphan_message_lock(_cleanup_state_for_app(app), key, lock)
+            _release_message_lock_user(app, key, lock)
 
 
 async def _resolve_admission_terminal(request: web.Request) -> web.Response:
@@ -3810,25 +3837,38 @@ async def _reserve_native_delivery(request, event, session_key, payload):
 
 
 async def _events(request: web.Request, *, resolve_terminal: bool = False) -> web.Response:
-    metrics: SidecarMetrics = request.app[METRICS_KEY]
-    if resolve_terminal:
-        refusal = await _authenticate_sensitive_request(request)
-        if refusal is not None:
-            return refusal
-    elif request.app[EVENT_AUTH_REQUIRED_KEY]:
-        body = await request.read()
-        try:
-            request.app[EVENT_AUTH_VERIFIER_KEY].verify(request.headers, body)
-        except EventAuthenticationError:
-            metrics.events_rejected += 1
-            metrics.event_auth_rejections += 1
-            return web.json_response(
-                {"ok": False, "error": "event authentication failed"},
-                status=401,
-            )
+    app = request.app
+    metrics: SidecarMetrics = app[METRICS_KEY]
     try:
-        payload = await request.json()
+        if resolve_terminal:
+            refusal = await asyncio.wait_for(
+                _authenticate_sensitive_request(request), timeout=EVENT_BODY_TIMEOUT_SECONDS,
+            )
+            if refusal is not None:
+                return refusal
+        elif app[EVENT_AUTH_REQUIRED_KEY]:
+            body = await asyncio.wait_for(request.read(), timeout=EVENT_BODY_TIMEOUT_SECONDS)
+            app[EVENT_AUTH_VERIFIER_KEY].verify(request.headers, body)
+        payload = await asyncio.wait_for(request.json(), timeout=EVENT_BODY_TIMEOUT_SECONDS)
         event = SidecarEvent.from_dict(payload)
+    except asyncio.TimeoutError:
+        metrics.events_rejected += 1
+        response = web.json_response(
+            {"ok": False, "error": "event body timeout", "retryable": True}, status=408,
+        )
+        response.force_close()
+        return response
+    except ConnectionError:
+        metrics.events_rejected += 1
+        response = web.json_response({"ok": False, "error": "event connection closed"}, status=400)
+        response.force_close()
+        return response
+    except EventAuthenticationError:
+        metrics.events_rejected += 1
+        metrics.event_auth_rejections += 1
+        return web.json_response(
+            {"ok": False, "error": "event authentication failed"}, status=401,
+        )
     except (EventValidationError, ValueError) as exc:
         metrics.events_rejected += 1
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
@@ -3874,14 +3914,14 @@ async def _events(request: web.Request, *, resolve_terminal: bool = False) -> we
             waited = await fence.wait(fence_claim.entry)
             if waited is None:
                 return web.json_response(
-                    {"ok": False, "error": "event_id owner pending"},
+                    {"ok": False, "error": "event_id owner pending", "retryable": True},
                     status=503,
                 )
             status, response_payload = waited
             return web.json_response(response_payload, status=status)
         if fence_claim.kind == "full":
             return web.json_response(
-                {"ok": False, "error": "event_id fence unavailable"},
+                {"ok": False, "error": "event_id fence unavailable", "retryable": True},
                 status=503,
             )
         assert fence_claim.kind == "owner" and fence_claim.entry is not None
@@ -3904,30 +3944,36 @@ async def _events(request: web.Request, *, resolve_terminal: bool = False) -> we
     response_finalized = False
     cancelled_after_runtime_delivery = False
     try:
-        async with _event_owner_lock(request.app, event) as session_key:
-            if receipt_fingerprint:
-                replay = fence.replay_confirmed_legacy_terminal(receipt_fingerprint)
-                if replay is not None:
-                    return replay
-            if resolve_terminal:
-                # We won the original event fence. Late POSTs must replay the
-                # native decision even when closing the stream schedules a PATCH.
-                response, post_lock_task = await _reserve_native_delivery(request, event, session_key, payload)
-            elif delivery_receipt is not None:
-                response, post_lock_task = await _apply_event_locked(
-                    request, event, session_key=session_key, on_terminal_write=delivery_receipt.set_result
-                )
-            else:
-                response, post_lock_task = await _apply_event_locked(request, event, session_key=session_key)
+        try:
+            async with _event_owner_lock(request.app, event) as session_key:
+                if receipt_fingerprint:
+                    replay = fence.replay_confirmed_legacy_terminal(receipt_fingerprint)
+                    if replay is not None:
+                        return replay
+                if resolve_terminal:
+                    # We won the original event fence. Late POSTs must replay the
+                    # native decision even when closing the stream schedules a PATCH.
+                    response, post_lock_task = await _reserve_native_delivery(request, event, session_key, payload)
+                elif delivery_receipt is not None:
+                    response, post_lock_task = await _apply_event_locked(
+                        request, event, session_key=session_key, on_terminal_write=delivery_receipt.set_result
+                    )
+                else:
+                    response, post_lock_task = await _apply_event_locked(request, event, session_key=session_key)
+        except _EventOwnerLockTimeout:
+            metrics.events_rejected += 1
+            response = web.json_response(
+                {"ok": False, "error": "event lock unavailable", "retryable": True}, status=503,
+            )
+            post_lock_task = None
         if delivery_receipt is not None:
             response = await _terminal_write_response(response, delivery_receipt, post_lock_task, payload)
         if isinstance(post_lock_task, RuntimeInteractionDeliveryReservation):
             completion_task = asyncio.create_task(
-                _complete_runtime_interaction_delivery(request, post_lock_task)
+                _complete_runtime_interaction_delivery(app, post_lock_task)
             )
             try:
                 response = await asyncio.shield(completion_task)
-                _checkpoint_session(request.app, session_key, _policy_profile_id(event) or "")
             except asyncio.CancelledError:
                 response = await completion_task
                 cancelled_after_runtime_delivery = True
@@ -3937,7 +3983,8 @@ async def _events(request: web.Request, *, resolve_terminal: bool = False) -> we
             unconfirmed_alias = legacy_alias and (
                 response.status != 200 or response_payload.get("applied") is not True
             )
-            if unconfirmed_alias or (
+            retryable = response.status == 503 and response_payload.get("retryable") is True
+            if unconfirmed_alias or retryable or (
                 _event_has_runtime_admission(event)
                 and not _is_exact_runtime_admission_response_payload(
                     response.status, response_payload
@@ -3971,10 +4018,27 @@ async def _events(request: web.Request, *, resolve_terminal: bool = False) -> we
             )
         raise
     if post_lock_task is not None and _should_await_card_update(event):
-        await post_lock_task
+        await asyncio.shield(post_lock_task)
     if _event_is_terminal(event) and post_lock_task is None:
         cleanup_runtime_state(_cleanup_state_for_app(request.app), time.time())
     return response
+
+
+def _retain_message_lock(app: web.Application, key: str) -> asyncio.Lock:
+    lock = app[MESSAGE_LOCKS_KEY].setdefault(key, asyncio.Lock())
+    users = app[MESSAGE_LOCK_USERS_KEY]
+    users[key] = users.get(key, 0) + 1
+    return lock
+
+
+def _release_message_lock_user(app: web.Application, key: str, lock: asyncio.Lock) -> None:
+    users = app[MESSAGE_LOCK_USERS_KEY]
+    remaining = users.get(key, 1) - 1
+    if remaining > 0:
+        users[key] = remaining
+    else:
+        users.pop(key, None)
+        cleanup_orphan_message_lock(_cleanup_state_for_app(app), key, lock)
 
 
 async def _terminal_write_response(response, delivery_receipt, work, payload):
@@ -5098,7 +5162,7 @@ async def _apply_event_locked(request, event, *, session_key, advance_sequence=T
                 app[table].setdefault(alias, owner)
     _remember_legacy_owner_receipt(request.app, key)
     profile = _policy_profile_id(event)
-    if profile is not None:
+    if profile is not None and not isinstance(result[1], RuntimeInteractionDeliveryReservation):
         current = app[SESSIONS_KEY].get(key)
         message_id = app[FEISHU_MESSAGE_IDS_KEY].get(key)
         if current is not None and current is not prior and message_id and message_id != prior_message_id:
@@ -5120,10 +5184,11 @@ async def _apply_event_locked_inner(
     post_lock_task is a coroutine that performs Feishu API calls outside the lock
     to avoid blocking subsequent event processing.
     """
-    metrics: SidecarMetrics = request.app[METRICS_KEY]
-    sessions: Dict[str, CardSession] = request.app[SESSIONS_KEY]
-    feishu_message_ids: Dict[str, str] = request.app[FEISHU_MESSAGE_IDS_KEY]
-    message_bot_ids: Dict[str, str] = request.app[MESSAGE_BOT_IDS_KEY]
+    app = request.app
+    metrics: SidecarMetrics = app[METRICS_KEY]
+    sessions: Dict[str, CardSession] = app[SESSIONS_KEY]
+    feishu_message_ids: Dict[str, str] = app[FEISHU_MESSAGE_IDS_KEY]
+    message_bot_ids: Dict[str, str] = app[MESSAGE_BOT_IDS_KEY]
     policy_profile_id = _policy_profile_id(event)
     if policy_profile_id is None:
         metrics.policy_event_checks += 1
@@ -5532,21 +5597,9 @@ async def _apply_event_locked_inner(
     if session is None:
         if (event.event == "message.started" or event.event in SESSION_CREATING_EVENTS
                 or pending_reopen is not None or _is_compaction_session_start(event)):
-            # Abandon stale sessions for the same conversation when a new
-            # session is being created.  This handles the interrupt scenario:
-            # the gateway interrupts a running turn and starts a new one
-            # without sending message.completed for the old turn — the old
-            # card would be stuck at "生成中" forever.
-            if pending_reopen is None and not _is_independent_notice_event(event):
-                await _abandon_stale_sessions_for_chat(
-                    request.app,
-                    event.chat_id,
-                    session_key,
-                    event,
-                    alias_to_session_key=(
-                        session_key if _is_redirect_followup_event(event) else None
-                    ),
-                )
+            redirect = pending_reopen is None and _is_redirect_followup_event(event)
+            if pending_reopen is None and not redirect and not _is_independent_notice_event(event):
+                _abandon_stale_sessions_for_chat(app, event.chat_id, session_key, event)
             session = copy.deepcopy(pending_reopen.candidate) if pending_reopen else CardSession(
                 conversation_id=event.conversation_id,
                 message_id=event.message_id,
@@ -5562,7 +5615,7 @@ async def _apply_event_locked_inner(
             )
             applied = (session.apply(event) if pending_reopen is None or event.event != "message.started"
                        else False)
-            if applied and reopen_predecessor is None:
+            if applied and reopen_predecessor is None and not redirect:
                 _register_session_aliases(request.app, incoming_event, session_key)
             if applied or retry_initial_event:
                 is_cron_completed = (
@@ -5748,6 +5801,11 @@ async def _apply_event_locked_inner(
                 message_id = str(delivery.message_id)
                 feishu_message_ids[session_key] = message_id
                 message_bot_ids[session_key] = route.bot_id
+                if redirect:
+                    _abandon_stale_sessions_for_chat(
+                        app, event.chat_id, session_key, event, alias_to_session_key=session_key,
+                    )
+                    _register_session_aliases(app, incoming_event, session_key)
                 if (
                     event_is_terminal
                     and render_result.disposition == "segmented"
@@ -6206,6 +6264,7 @@ async def _apply_event_locked_inner(
                 ),
             }
         ), None
+    app = request.app
     terminal_receipt_update = None
     terminal_unresolved_receipt = (
         event_is_terminal and not terminal_already_handled
@@ -6213,7 +6272,7 @@ async def _apply_event_locked_inner(
         and session.active_interaction.status == "failed"
     )
     if applied and (event.event.startswith("interaction.") or terminal_unresolved_receipt):
-        _store_interaction_result(request.app, session)
+        _store_interaction_result(app, session)
         # Callback responses replace their own legacy card in Feishu. Gateway
         # text completions and failure events have no such response: settle the
         # actual auxiliary message explicitly rather than leaving dead controls.
@@ -6234,23 +6293,23 @@ async def _apply_event_locked_inner(
             # This snapshot targets the auxiliary receipt, not the historical
             # body owner. A restored legacy owner must not change its dialect.
             receipt_snapshot.legacy_owner_receipt = {}
-            if _interaction_mode_for_session_key(request.app, session_key) == "callback":
+            if _interaction_mode_for_session_key(app, session_key) == "callback":
                 receipt_card = _render_interaction_callback_card_for_app(
-                    request.app, receipt_snapshot, session_key=session_key
+                    app, receipt_snapshot, session_key=session_key
                 )
             else:
                 receipt_card = _render_static_display_card(
-                    request.app, receipt_snapshot, session_key=session_key,
+                    app, receipt_snapshot, session_key=session_key,
                     note="交互结果已记录，后续进展以回复卡为准",
                     display_state="display_receipt",
                 )
             fingerprint = approval_receipt_fingerprint(receipt_snapshot, receipt_snapshot.active_interaction)
             async def update_receipt():
                 if receipt_card is None or not inspect_card_limits(receipt_card).safe:
-                    request.app[DIAGNOSTICS_KEY]["last_interaction_receipt_update"] = "failed"
+                    app[DIAGNOSTICS_KEY]["last_interaction_receipt_update"] = "failed"
                     return
                 updated = await _update_card_for_app(
-                    request.app, receipt.feishu_message_id, receipt_card,
+                    app, receipt.feishu_message_id, receipt_card,
                     message_bot_ids.get(session_key),
                     is_current=lambda: sessions.get(session_key) is session and session.active_interaction is receipt
                     and (not fingerprint or fingerprint == approval_receipt_fingerprint(session, receipt)),
@@ -6260,7 +6319,7 @@ async def _apply_event_locked_inner(
                         and sessions.get(session_key) is session and session.active_interaction is receipt
                         and fingerprint == approval_receipt_fingerprint(session, receipt)):
                     receipt.receipt_fingerprint = fingerprint
-                request.app[DIAGNOSTICS_KEY]["last_interaction_receipt_update"] = "delivered" if updated else "failed"
+                app[DIAGNOSTICS_KEY]["last_interaction_receipt_update"] = "delivered" if updated else "failed"
 
             if terminal_unresolved_receipt:
                 # Reuse the one managed terminal task; optional receipt cleanup
@@ -6269,7 +6328,9 @@ async def _apply_event_locked_inner(
             else:
                 await update_receipt()
     if event_is_terminal:
-        request.app[DIAGNOSTICS_KEY]["last_terminal_event"] = {
+        if applied:
+            _cancel_card_animation(app, session_key)
+        app[DIAGNOSTICS_KEY]["last_terminal_event"] = {
             "message_id_hash": _diagnostic_id_hash(event.message_id),
             "event": event.event,
             "sequence": event.sequence,
@@ -6293,7 +6354,7 @@ async def _apply_event_locked_inner(
         if event_is_terminal and not is_silence_or_fallback:
             _store_card_summary(request.app, event, session, feishu_message_id)
         is_terminal = event_is_terminal
-        controller = _flush_controller_for_session(request.app, session_key)
+        controller = _flush_controller_for_session(app, session_key)
         bot_id = message_bot_ids.get(session_key)
         owner_generation = session.display_segment.get("generation", 0)
         if is_silence_or_fallback:
@@ -6359,29 +6420,29 @@ async def _apply_event_locked_inner(
             latest_card = render_result.card
             if refresh.refresh_failed_receipt_first:
                 latest_card = _render_session_card_for_app(
-                    request.app, latest_session, session_key=session_key)
+                    app, latest_session, session_key=session_key)
             card_source = refresh.card_source(
-                lambda: _interaction_mode_for_session_key(request.app, session_key)
+                lambda: _interaction_mode_for_session_key(app, session_key)
             )
             if card_source == "separate_receipt":
                 return True
             if card_source == "callback_owner":
                 latest_card = _render_interaction_callback_card_for_app(
-                    request.app, latest_session, session_key=session_key
+                    app, latest_session, session_key=session_key
                 )
             elif card_source == "text_receipt_owner":
                 latest_card = _render_static_display_card(
-                    request.app, copy.deepcopy(latest_session), session_key=session_key,
+                    app, copy.deepcopy(latest_session), session_key=session_key,
                     note="交互结果已记录，后续进展以回复卡为准",
                     display_state="display_receipt",
                 ) or latest_card
             if is_terminal and render_result.disposition == "card":
                 if not is_silence_or_fallback:
-                    await _populate_subscription_usage(request.app, latest_session)
+                    await _populate_subscription_usage(app, latest_session)
                 populated_result = _render_session_card_result_for_app(
-                    request.app, latest_session
+                    app, latest_session
                 )
-                populated_result = _existing_owner_render_result(request.app, latest_session, populated_result, session_key=session_key)
+                populated_result = _existing_owner_render_result(app, latest_session, populated_result, session_key=session_key)
                 if populated_result.disposition == "card":
                     latest_card = populated_result.card
                 else:
@@ -6390,9 +6451,9 @@ async def _apply_event_locked_inner(
                     # full answer or switching disposition after Hermes decided.
                     latest_session.subscription_usage = ""
                     bounded_result = _render_session_card_result_for_app(
-                        request.app, latest_session
+                        app, latest_session
                     )
-                    bounded_result = _existing_owner_render_result(request.app, latest_session, bounded_result, session_key=session_key)
+                    bounded_result = _existing_owner_render_result(app, latest_session, bounded_result, session_key=session_key)
                     if bounded_result.disposition == "card":
                         latest_card = bounded_result.card
             if terminal_target is not None:
@@ -6405,7 +6466,7 @@ async def _apply_event_locked_inner(
                         resume_recovery=resume_recovery,
                     ),
                     latest_session,
-                    _AppTerminalTransport(request.app, latest_session, replay=bool(resume_terminal_state)),
+                    _AppTerminalTransport(app, latest_session, replay=bool(resume_terminal_state)),
                     is_current=lambda: session.display_segment.get("generation", 0) == owner_generation,
                 )
                 if on_terminal_write is not None:
@@ -6420,34 +6481,38 @@ async def _apply_event_locked_inner(
                     on_terminal_write(CardDeliveryResult(target_id if outcome == "delivered" else None, outcome))
                 updated = terminal_outcome.updated
                 if terminal_outcome.superseded:
-                    request.app[DIAGNOSTICS_KEY]["last_terminal_delivery"] = {
+                    app[DIAGNOSTICS_KEY]["last_terminal_delivery"] = {
                         "message_id_hash": _diagnostic_id_hash(terminal_target.message_id),
                         "event": terminal_target.event,
                         "outcome": "superseded",
                         "error_kind": "owner_changed",
                     }
                     return False
-                if terminal_outcome.recovery is not None:
-                    request.app[DIAGNOSTICS_KEY]["last_terminal_delivery"] = {
+                if terminal_outcome.recovery is not None or latest_session.terminal_delivery_state == "unknown":
+                    app[DIAGNOSTICS_KEY]["last_terminal_delivery"] = {
                         "message_id_hash": _diagnostic_id_hash(terminal_target.message_id),
                         "event": terminal_target.event,
                         "outcome": latest_session.terminal_delivery_state,
-                        "error_kind": terminal_outcome.recovery.error_kind,
+                        "error_kind": (
+                            terminal_outcome.recovery.error_kind
+                            if terminal_outcome.recovery is not None
+                            else "PatchOutcomeUnknown"
+                        ),
                     }
                 if terminal_outcome.commit_native:
-                    _commit_native_handoff(request.app, handoff_identity, handoff_record)
+                    _commit_native_handoff(app, handoff_identity, handoff_record)
                 if sessions.get(session_key) is latest_session:
                     # Commit the actual write result before optional notices
                     # or receipt cleanup can delay the terminal task.
                     confirmed_update = (
                         updated and render_result.disposition == "card" and not is_silence_or_fallback
-                        and await _remember_confirmed_legacy_terminal(request.app, latest_session, incoming_event)
+                        and await _remember_confirmed_legacy_terminal(app, latest_session, incoming_event)
                     )
                     if confirmed_update or legacy_fingerprint:
-                        _checkpoint_session(request.app, session_key, _policy_profile_id(event) or "")
+                        _checkpoint_session(app, session_key, _policy_profile_id(event) or "")
             else:
                 updated = await _update_card_for_app(
-                    request.app, feishu_message_id, latest_card, bot_id,
+                    app, feishu_message_id, latest_card, bot_id,
                     notice_update=event.event == "system.notice",
                     is_current=lambda: session.display_segment.get("generation", 0) == owner_generation,
                 )
@@ -6455,7 +6520,7 @@ async def _apply_event_locked_inner(
                 # Each heartbeat refresh pushes the recall deadline out; the card only goes away
                 # once the refreshes stop.
                 _schedule_heartbeat_recall(
-                    request.app,
+                    app,
                     session_key=session_key,
                     message_id=feishu_message_id,
                     bot_id=bot_id,
@@ -6465,14 +6530,14 @@ async def _apply_event_locked_inner(
                     and render_result.disposition in {"card", "segmented"}):
                 # Notify for the confirmed turn, before any optional old-card I/O.
                 await _notify_confirmed_completion(
-                    request.app, session_key, latest_session, event,
+                    app, session_key, latest_session, event,
                     card_config=completion_card_config, bot_id=bot_id,
                 )
             if is_terminal and render_result.disposition == "card":
                 try:
                     # Receipt compaction can follow retirement once the new
                     # owner has already received the terminal body.
-                    retirement = request.app[CONTINUATION_RETIREMENT_TASKS_KEY].get(
+                    retirement = app[CONTINUATION_RETIREMENT_TASKS_KEY].get(
                         (id(latest_session), owner_generation)
                     )
                     if retirement is not None:
@@ -6482,46 +6547,45 @@ async def _apply_event_locked_inner(
                                 or message_bot_ids.get(session_key) != bot_id
                                 or latest_session.display_segment.get("generation", 0) != owner_generation):
                             return updated
-                    await _settle_approval_displays(request.app, session_key, latest_session)
+                    await _settle_approval_displays(app, session_key, latest_session)
                 except Exception:
-                    request.app[DIAGNOSTICS_KEY]["last_approval_display_cleanup"] = "retained"
+                    app[DIAGNOSTICS_KEY]["last_approval_display_cleanup"] = "retained"
             if terminal_receipt_update is not None:
                 await terminal_receipt_update()
             if is_terminal and render_result.disposition == "card":
                 receipt = latest_session.active_interaction
                 if (updated and latest_session.terminal_delivery_state == "delivered"
-                        and request.app[SESSIONS_KEY].get(session_key) is latest_session
+                        and app[SESSIONS_KEY].get(session_key) is latest_session
                         and receipt is not None and receipt.status in {"completed", "failed"}
                         and receipt.feishu_message_id != feishu_message_id
                         and receipt.receipt_fingerprint
                         and receipt.receipt_fingerprint == approval_receipt_fingerprint(latest_session, receipt)):
                     # The answer was delivered before the optional receipt I/O.
                     # Compact only after its full scope has an independent ACK.
-                    compact = _render_session_card_for_app(request.app, latest_session, session_key=session_key)
+                    compact = _render_session_card_for_app(app, latest_session, session_key=session_key)
                     if compact != latest_card and inspect_card_limits(compact).safe:
-                        await _update_card_for_app(request.app, feishu_message_id, compact, bot_id,
-                            is_current=lambda: request.app[SESSIONS_KEY].get(session_key) is latest_session
-                            and request.app[FEISHU_MESSAGE_IDS_KEY].get(session_key) == feishu_message_id
+                        await _update_card_for_app(app, feishu_message_id, compact, bot_id,
+                            is_current=lambda: app[SESSIONS_KEY].get(session_key) is latest_session
+                            and app[FEISHU_MESSAGE_IDS_KEY].get(session_key) == feishu_message_id
                             and latest_session.display_segment.get("generation", 0) == owner_generation
                             and latest_session.active_interaction is receipt)
-            if is_terminal and request.app[SESSIONS_KEY].get(session_key) is latest_session:
-                _checkpoint_session(request.app, session_key, _policy_profile_id(event) or "")
+            if is_terminal and app[SESSIONS_KEY].get(session_key) is latest_session:
+                _checkpoint_session(app, session_key, _policy_profile_id(event) or "")
             return updated
 
         if is_terminal:
             if not resume_recovery and session.terminal_disposition != "segmented":
                 session.terminal_delivery_state = "pending"
-            await controller.drain(_final_drain_timeout_seconds(request.app, session_key))
-            if legacy_fingerprint and render_result.disposition in {"card", "segmented"} and not is_silence_or_fallback:
-                session.legacy_terminal_fingerprint = legacy_fingerprint
-            current_task = _schedule_terminal_work(request.app, session_key, controller, _render_and_update)
-            session.restored_unconfirmed_terminal = False
-            if render_result.disposition == "native":
-                _track_native_handoff_repair_task(
-                    request.app,
-                    handoff_identity,
-                    current_task,
-                )
+            try:
+                await controller.drain(_final_drain_timeout_seconds(app, session_key))
+            finally:
+                # State is already applied, so the flush owns the write after disconnect.
+                if legacy_fingerprint and render_result.disposition in {"card", "segmented"} and not is_silence_or_fallback:
+                    session.legacy_terminal_fingerprint = legacy_fingerprint
+                current_task = _schedule_terminal_work(app, session_key, controller, _render_and_update)
+                session.restored_unconfirmed_terminal = False
+                if render_result.disposition == "native":
+                    _track_native_handoff_repair_task(app, handoff_identity, current_task)
         else:
             current_task = controller.schedule(_render_and_update, terminal=False)
         post_lock_task = current_task
@@ -6979,8 +7043,8 @@ class _AppTerminalTransport:
 
     async def patch(
         self, plan: TerminalDeliveryPlan, *, is_current: Callable[[], bool]
-    ) -> bool:
-        return await _update_card_for_app(
+    ) -> CardPatchResult:
+        return await _update_card_with_result(
             self.app, plan.target.message_id, plan.card, plan.target.bot_id,
             notice_update=plan.target.event == "system.notice",
             is_current=is_current,
@@ -6988,7 +7052,7 @@ class _AppTerminalTransport:
 
     async def retry(
         self, plan: TerminalDeliveryPlan, *, is_current: Callable[[], bool]
-    ) -> bool:
+    ) -> CardPatchResult:
         return await _retry_terminal_update(
             self.app, plan.target.message_id, plan.card, plan.target.bot_id,
             is_current,
@@ -7200,7 +7264,7 @@ def _post_terminal_cleanup(
             return
         error = task.exception()
         if error is not None:
-            logger.warning("terminal card update task failed", exc_info=error)
+            logger.warning("terminal card update task failed (%s)", type(error).__name__)
     except asyncio.CancelledError:
         return
     finally:
@@ -7240,6 +7304,12 @@ def _ensure_card_animation(
             completed,
         )
     )
+
+
+def _cancel_card_animation(app: web.Application, session_key: str) -> None:
+    task = app[CARD_ANIMATION_TASKS_KEY].get(session_key)
+    if task is not None:
+        task.cancel()
 
 
 async def _finalize_interaction_predecessor(
@@ -7317,13 +7387,12 @@ async def _finalize_interaction_predecessor(
 
 
 async def _complete_runtime_interaction_delivery(
-    request: web.Request,
+    app: web.Application,
     reservation: RuntimeInteractionDeliveryReservation,
 ) -> web.Response:
-    app = request.app
     metrics: SidecarMetrics = app[METRICS_KEY]
-    delivery = await _send_card(
-        request,
+    delivery = await _send_card_for_app(
+        app,
         reservation.chat_id,
         copy.deepcopy(reservation.card),
         reservation.bot_id,
@@ -7411,6 +7480,7 @@ async def _complete_runtime_interaction_delivery(
         reservation.interaction.runtime_delivery_fingerprint = reservation.admission_fingerprint
         _store_interaction_result(app, reservation.session)
         reservations.pop(reservation.session_key, None)
+        _checkpoint_session(app, reservation.session_key, reservation.session.route_profile_id)
         committed = True
 
     if committed:
@@ -7480,7 +7550,7 @@ async def _run_card_animation(
             update_failed = not updated
             return updated
 
-        await controller.schedule(render_and_update, terminal=False)
+        await asyncio.shield(controller.schedule(render_and_update, terminal=False))
         if update_failed:
             return
         if not _card_animation_is_current(app, session_key, session):
@@ -8996,12 +9066,29 @@ async def _update_card_for_app(
     is_current: Callable[[], bool] | None = None,
     notice_update: bool = False,
 ) -> bool:
+    result = await _update_card_with_result(
+        app, message_id, card, bot_id, is_current=is_current, notice_update=notice_update,
+    )
+    return result.outcome == "delivered"
+
+
+async def _update_card_with_result(
+    app: web.Application,
+    message_id: str,
+    card: dict[str, Any],
+    bot_id: str | None,
+    *,
+    is_current: Callable[[], bool] | None = None,
+    notice_update: bool = False,
+) -> CardPatchResult:
     metrics: SidecarMetrics = app[METRICS_KEY]
     notice_scope = _restart_scope_for_message(app, message_id, bot_id)
     notice_snapshot = _restart_notice_snapshot(app, notice_scope)
+    uncertain = False
+    retryable = False
     for attempt in range(UPDATE_MAX_ATTEMPTS):
         if is_current is not None and not is_current():
-            return False
+            return CardPatchResult("not_sent")
         if attempt > 0:
             metrics.feishu_update_retries += 1
         metrics.feishu_update_attempts += 1
@@ -9017,32 +9104,47 @@ async def _update_card_for_app(
             logger.warning("Feishu card update failed: %s", message)
             metrics.feishu_update_failures += 1
             if is_current is not None and not is_current():
-                return False
+                return CardPatchResult("not_sent")
+            if isinstance(exc, FeishuAPIError):
+                uncertain = uncertain or exc.outcome == "unknown"
+                retryable = exc.retryable
+                if not retryable:
+                    break
+                if exc.retry_after_seconds and attempt + 1 < UPDATE_MAX_ATTEMPTS:
+                    await asyncio.sleep(min(exc.retry_after_seconds, UPDATE_MAX_RETRY_AFTER_SECONDS))
+            else:
+                uncertain = True
+                retryable = True
             continue
         metrics.feishu_update_latency_ms = int((time.monotonic() - started_at) * 1000)
         metrics.feishu_update_successes += 1
         if is_current is not None and not is_current():
-            return False
+            return CardPatchResult("not_sent")
         _retire_restart_notices(app, notice_scope, notice_snapshot)
-        return True
+        return CardPatchResult("delivered")
     if notice_update:
         metrics.notice_update_failures += 1
-    return False
+    return CardPatchResult("unknown" if uncertain else "not_sent", retryable)
 
 
 async def _retry_terminal_update(
     app: web.Application, message_id: str, card: dict[str, Any], bot_id: str | None,
     is_current: Callable[[], bool] | None = None,
-) -> bool:
+) -> CardPatchResult:
+    uncertain = False
     for delay in (1.0, 2.0, 4.0):
         if is_current is not None and not is_current():
-            return False
+            break
         await asyncio.sleep(delay)
         if is_current is not None and not is_current():
-            return False
-        if await _update_card_for_app(app, message_id, card, bot_id, is_current=is_current):
-            return True
-    return False
+            break
+        result = await _update_card_with_result(app, message_id, card, bot_id, is_current=is_current)
+        if result.outcome == "delivered":
+            return result
+        uncertain = uncertain or result.outcome == "unknown"
+        if not result.retryable:
+            break
+    return CardPatchResult("unknown" if uncertain else "not_sent")
 
 
 def _restore_session_snapshot(
@@ -9081,7 +9183,7 @@ def _reset_session_for_new_turn(app: web.Application, session_key: str) -> None:
         animation_task.cancel()
 
 
-async def _abandon_stale_sessions_for_chat(
+def _abandon_stale_sessions_for_chat(
     app: web.Application,
     chat_id: str,
     new_session_key: str,
@@ -9102,8 +9204,6 @@ async def _abandon_stale_sessions_for_chat(
     Explicit redirect handoffs affect only their named source turn.
     """
     sessions: Dict[str, CardSession] = app[SESSIONS_KEY]
-    feishu_message_ids: Dict[str, str] = app[FEISHU_MESSAGE_IDS_KEY]
-    message_bot_ids: Dict[str, str] = app[MESSAGE_BOT_IDS_KEY]
 
     # Extract profile_id prefix from new_session_key (format: "profile:msg_id")
     new_profile = new_session_key.split(":", 1)[0] if ":" in new_session_key else ""
@@ -9168,49 +9268,73 @@ async def _abandon_stale_sessions_for_chat(
         sess = sessions.get(key)
         if sess is None:
             continue
-        already_terminal = sess.status in {"completed", "failed"}
         if alias_to_session_key and key == redirect_source_key:
             app[SESSION_ALIASES_KEY][key] = alias_to_session_key
             app[REDIRECT_SESSION_ALIASES_KEY][key] = alias_to_session_key
             for alias_key, canonical_key in tuple(app[SESSION_ALIASES_KEY].items()):
                 if canonical_key == key:
                     app[SESSION_ALIASES_KEY][alias_key] = alias_to_session_key
-        if already_terminal:
+        retirement_owners = app[CARD_RETIREMENT_OWNERS_KEY]
+        owner_id = id(sess)
+        if sess.status in {"completed", "failed"} or owner_id in retirement_owners:
             continue
-        sess.timeline.complete()
-        sess.status = "failed"
-        sess.answer_text = (
-            sess.answer_text.rstrip()
+        # Queue retirement on the predecessor lock so concurrent redirects
+        # can finish acquiring their successors without holding two locks.
+        lock = _retain_message_lock(app, key)
+        retirement_owners.add(owner_id)
+        task = asyncio.create_task(_retire_stale_session(app, key, sess, lock))
+        task.add_done_callback(
+            lambda _, key=key, lock=lock, owner_id=owner_id: _finish_card_retirement(
+                app, key, lock, owner_id,
+            ),
+        )
+        _track_card_flush_task(app, task)
+
+
+def _finish_card_retirement(
+    app: web.Application, key: str, lock: asyncio.Lock, owner_id: int,
+) -> None:
+    app[CARD_RETIREMENT_OWNERS_KEY].discard(owner_id)
+    _release_message_lock_user(app, key, lock)
+
+
+async def _retire_stale_session(
+    app: web.Application, key: str, session: CardSession, lock: asyncio.Lock,
+) -> None:
+    async with lock:
+        if app[SESSIONS_KEY].get(key) is not session or session.status in {"completed", "failed"}:
+            return
+        session.timeline.complete()
+        session.status = "failed"
+        _cancel_card_animation(app, key)
+        session.answer_text = (
+            session.answer_text.rstrip()
             + "\n\n> 本轮已被新对话替代，任务尚未确认完成。"
         ).lstrip()
-        sess.updated_at = time.time()
+        session.updated_at = time.time()
         card_config = app[SESSION_CARD_CONFIGS_KEY].get(
             key, app[BASE_CARD_CONFIG_KEY]
         )
-        sess.refresh_display_status_source(
+        session.refresh_display_status_source(
             StatusConfig.from_mapping(card_config.get("status"))
         )
         logger.info(
-            "Abandoning stale session %s (chat_hash=%s, ans=%d chars) "
-            "— new session %s is taking over",
-            _diagnostic_id_hash(key),
-            _diagnostic_id_hash(chat_id),
-            len(sess.answer_text),
-            _diagnostic_id_hash(new_session_key),
+            "Abandoning stale session %s (chat_hash=%s, ans=%d chars)",
+            _diagnostic_id_hash(key), _diagnostic_id_hash(session.chat_id),
+            len(session.answer_text),
         )
-        feishu_msg_id = feishu_message_ids.get(key)
-        bot_id = message_bot_ids.get(key)
+        feishu_msg_id = app[FEISHU_MESSAGE_IDS_KEY].get(key)
         if feishu_msg_id is not None:
-            await _schedule_abandoned_session_terminal_update(
+            _schedule_abandoned_session_terminal_update(
                 app,
                 session_key=key,
-                session=sess,
+                session=session,
                 feishu_message_id=feishu_msg_id,
-                bot_id=bot_id,
+                bot_id=app[MESSAGE_BOT_IDS_KEY].get(key),
             )
 
 
-async def _schedule_abandoned_session_terminal_update(
+def _schedule_abandoned_session_terminal_update(
     app: web.Application,
     *,
     session_key: str,
@@ -9219,7 +9343,6 @@ async def _schedule_abandoned_session_terminal_update(
     bot_id: str | None,
 ) -> None:
     controller = _flush_controller_for_session(app, session_key)
-    await controller.drain(_final_drain_timeout_seconds(app, session_key))
 
     async def render_and_update() -> bool:
         if app[SESSIONS_KEY].get(session_key) is not session:
@@ -9250,9 +9373,22 @@ def _flush_controller_for_session(
     controller = FlushController(
         interval_seconds=interval_ms / 1000.0,
         metrics=app[METRICS_KEY],
+        track_task=lambda task: _track_card_flush_task(app, task),
     )
     controllers[session_key] = controller
     return controller
+
+
+def _track_card_flush_task(app: web.Application, task: asyncio.Task[None]) -> None:
+    tasks = app[CARD_FLUSH_TASKS_KEY]
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    task.add_done_callback(_report_card_flush_failure)
+
+
+def _report_card_flush_failure(task: asyncio.Task[None]) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning("card flush task failed (%s)", type(error).__name__)
 
 
 def _final_drain_timeout_seconds(app: web.Application, session_key: str) -> float:

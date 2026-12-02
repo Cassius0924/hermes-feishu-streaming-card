@@ -8,7 +8,7 @@ fallback after Hermes has transferred ownership.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 from .delivery import CardDeliveryResult
 
@@ -44,14 +44,20 @@ class TerminalOwner(Protocol):
     terminal_delivery_state: str
 
 
+@dataclass(frozen=True)
+class CardPatchResult:
+    outcome: Literal["delivered", "not_sent", "unknown"]
+    retryable: bool = False
+
+
 class TerminalTransport(Protocol):
     async def patch(
         self, plan: TerminalDeliveryPlan, *, is_current: Callable[[], bool]
-    ) -> bool: ...
+    ) -> CardPatchResult: ...
 
     async def retry(
         self, plan: TerminalDeliveryPlan, *, is_current: Callable[[], bool]
-    ) -> bool: ...
+    ) -> CardPatchResult: ...
 
     async def recover(self, plan: TerminalDeliveryPlan) -> CardDeliveryResult: ...
 
@@ -81,14 +87,18 @@ async def deliver_terminal(
     if not is_current():
         return TerminalDeliveryOutcome(False, superseded=True)
     updated = False
+    uncertain = False
     if not plan.resume_recovery:
-        updated = await transport.patch(plan, is_current=is_current)
+        patch = await transport.patch(plan, is_current=is_current)
         if not is_current():
             return TerminalDeliveryOutcome(False, superseded=True)
-        if not updated:
-            updated = await transport.retry(plan, is_current=is_current)
+        uncertain = patch.outcome == "unknown"
+        if patch.retryable:
+            patch = await transport.retry(plan, is_current=is_current)
             if not is_current():
                 return TerminalDeliveryOutcome(False, superseded=True)
+            uncertain = uncertain or patch.outcome == "unknown"
+        updated = patch.outcome == "delivered"
     recovery = None
     if plan.disposition in {"card", "segmented"}:
         if updated:
@@ -98,6 +108,9 @@ async def deliver_terminal(
             and plan.allow_recover
             and (owner.terminal_delivery_state == "pending" or plan.resume_recovery)
         ):
+            if uncertain:
+                owner.terminal_delivery_state = "unknown"
+                return TerminalDeliveryOutcome(False)
             owner.terminal_delivery_state = "recovering"
             recovery = await transport.recover(plan)
             if not is_current():

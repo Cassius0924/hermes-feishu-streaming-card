@@ -6624,6 +6624,7 @@ def test_resume_picker_group_rejects_different_operator(monkeypatch):
         hook_runtime, "P2CardActionTriggerResponse", FakeP2Response, raising=False
     )
     monkeypatch.setattr(hook_runtime, "CallBackCard", FakeCallBackCard, raising=False)
+    monkeypatch.setattr(hook_runtime, "CallBackToast", SimpleNamespace, raising=False)
     adapter = DummyFeishuAdapter()
     runner = SimpleNamespace(adapters={"feishu": adapter})
     hook_runtime.install_feishu_command_card_adapter_methods(runner)
@@ -6652,8 +6653,8 @@ def test_resume_picker_group_rejects_different_operator(monkeypatch):
 
     response = adapter._on_card_action_trigger(data)
 
-    assert response.card.type == "raw"
-    assert response.card.data["header"]["template"] == "red"
+    assert response.card is None
+    assert response.toast.type == "warning"
     assert adapter.submitted == []
     assert "resume-1" in adapter._hfc_resume_picker_state
 
@@ -11504,14 +11505,10 @@ def test_emit_from_hermes_locals_without_running_loop_fails_open(monkeypatch):
 async def test_post_json_constructs_json_post_and_timeout(monkeypatch):
     opened = {}
 
-    def fake_open_request(req, timeout):
-        opened["url"] = req.full_url
-        opened["method"] = req.get_method()
-        opened["headers"] = dict(req.header_items())
-        opened["body"] = req.data
-        opened["timeout"] = timeout
+    async def fake_post_event(url, body, headers, timeout, **options):
+        opened.update(url=url, body=body, headers=headers, timeout=timeout, **options)
 
-    monkeypatch.setattr(hook_runtime, "_open_request", fake_open_request)
+    monkeypatch.setattr(hook_runtime, "post_event", fake_post_event)
     monkeypatch.setattr(hook_runtime, "read_transport_root_secret", lambda: None)
 
     await hook_runtime._post_json(
@@ -11521,9 +11518,10 @@ async def test_post_json_constructs_json_post_and_timeout(monkeypatch):
     )
 
     assert opened["url"] == "http://sidecar.test/events"
-    assert opened["method"] == "POST"
-    assert opened["headers"]["Content-type"] == "application/json"
-    assert "X-hfc-event-signature" not in opened["headers"]
+    assert opened["return_payload"] is False
+    headers = {key.lower(): value for key, value in opened["headers"].items()}
+    assert headers["content-type"] == "application/json"
+    assert "x-hfc-event-signature" not in headers
     assert json.loads(opened["body"].decode("utf-8")) == {
         "event": "message.started",
         "data": {"text": "对象文本"},
@@ -11536,11 +11534,10 @@ async def test_post_json_signs_event_body_with_private_transport_root(monkeypatc
     opened = {}
     secret = b"r" * 32
 
-    def fake_open_request(req, timeout):
-        opened["headers"] = dict(req.header_items())
-        opened["body"] = req.data
+    async def fake_post_event(url, body, headers, timeout, **options):
+        opened.update(headers=headers, body=body)
 
-    monkeypatch.setattr(hook_runtime, "_open_request", fake_open_request)
+    monkeypatch.setattr(hook_runtime, "post_event", fake_post_event)
     monkeypatch.setattr(
         hook_runtime,
         "read_transport_root_secret",
@@ -11581,11 +11578,11 @@ async def test_post_json_does_not_add_event_proof_to_other_sidecar_paths(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_post_json_propagates_http_errors_from_open_request(monkeypatch):
-    def fake_open_request(_req, _timeout):
+async def test_post_json_propagates_event_transport_http_errors(monkeypatch):
+    async def fake_post_event(*args, **kwargs):
         raise error.HTTPError("http://sidecar.test/events", 500, "boom", {}, None)
 
-    monkeypatch.setattr(hook_runtime, "_open_request", fake_open_request)
+    monkeypatch.setattr(hook_runtime, "post_event", fake_post_event)
 
     with pytest.raises(error.HTTPError):
         await hook_runtime._post_json(
@@ -11996,8 +11993,9 @@ def test_form_submit_guards_callback_card_dialect(monkeypatch, card, expects_raw
         assert response.toast.content == "已选择"
 
 
-def test_interaction_select_retries_fast_transient_disconnect_within_one_budget(
-    monkeypatch,
+@pytest.mark.parametrize("connection_refused", [True, False])
+def test_interaction_select_retries_only_before_connection(
+    monkeypatch, connection_refused,
 ):
     class FakeCallBackCard:
         def __init__(self):
@@ -12030,6 +12028,8 @@ def test_interaction_select_retries_fast_transient_disconnect_within_one_budget(
     def fake_post(url, payload, timeout):
         calls.append(timeout)
         if len(calls) == 1:
+            if connection_refused:
+                raise ConnectionRefusedError
             raise RemoteDisconnected("sidecar closed before response")
         return {"ok": True, "card": {"header": {}, "elements": []}}
 
@@ -12055,11 +12055,15 @@ def test_interaction_select_retries_fast_transient_disconnect_within_one_budget(
         ),
     )
 
-    assert len(calls) == 2
+    assert len(calls) == (2 if connection_refused else 1)
     assert calls[0] == hook_runtime.INTERACTION_ACTION_TOTAL_TIMEOUT_SECONDS
-    assert 0 < calls[1] <= hook_runtime.INTERACTION_ACTION_TOTAL_TIMEOUT_SECONDS
-    assert sleeps == [hook_runtime.INTERACTION_ACTION_RETRY_DELAY_SECONDS]
-    assert response.card.type == "raw"
+    if connection_refused:
+        assert 0 < calls[1] <= hook_runtime.INTERACTION_ACTION_TOTAL_TIMEOUT_SECONDS
+        assert sleeps == [hook_runtime.INTERACTION_ACTION_RETRY_DELAY_SECONDS]
+        assert response.card.type == "raw"
+    else:
+        assert not sleeps
+        assert response.card is None
 
 
 def test_interaction_select_never_retries_http_or_propagates_application_error(
@@ -12801,9 +12805,7 @@ def test_interaction_select_rejection_shows_safe_feedback(monkeypatch, status, e
     assert response.toast.type == "warning"
     assert expected in response.toast.content
     assert "private" not in response.toast.content
-    assert len(calls) <= hook_runtime.INTERACTION_ACTION_FORWARD_ATTEMPTS
-    if status != "timeout":
-        assert len(calls) == 1
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
@@ -13391,7 +13393,7 @@ def test_native_command_card_logs_never_expose_raw_identifiers(
     )
 
     output = caplog.text + capsys.readouterr().err
-    assert result is False
+    assert result is None
     assert message_id not in output
     assert "message#" in output
     assert "RuntimeError" in output

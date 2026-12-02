@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+from concurrent.futures import Future
 import copy
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -31,6 +32,8 @@ from urllib import error as urlerror
 from urllib import parse
 from urllib import request
 
+import aiohttp
+
 from . import __version__
 from . import completion_diagnostics as _completion_diagnostics
 from .card_limits import serialize_card_for_delivery
@@ -57,6 +60,7 @@ from .command_cards import (
     hfc_command_result_template as _hfc_command_result_template,
 )
 from .events import completion_turn_outcome, terminal_request_digest
+from .event_transport import post_event
 from .event_auth import (
     sign_event_request,
     sign_native_handoff_ack_request,
@@ -341,7 +345,8 @@ _ACTIVE_FALLBACK_MESSAGE_IDS: dict[tuple[str, str, str | None], str] = {}
 _CURRENT_FALLBACK_KEYS: dict[tuple[str, str], tuple[str, str, str | None]] = {}
 _FALLBACK_LIFECYCLE_COUNTS: dict[tuple[str, str], int] = {}
 _AMBIGUOUS_TERMINAL = object()
-_SEND_LOCKS: dict[tuple[int, str, str], asyncio.Lock] = {}
+# Senders keep the lock alive until their queued request finishes.
+_SEND_LOCKS: weakref.WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = weakref.WeakValueDictionary()
 _SEND_LOCKS_GUARD = threading.Lock()
 _POST_FAILED = object()
 _PENDING_DELTAS: dict[tuple[int, str, str, str, str], _PendingDelta] = {}
@@ -3631,6 +3636,7 @@ async def _post_admission_terminal(
     finally:
         if acquired:
             lock.release()
+        del lock
 
 
 async def finalize_exact_base_no_text(local_vars: dict[str, Any]) -> None:
@@ -5113,17 +5119,10 @@ def _hfc_exception_summary(exc: BaseException) -> str:
     return f"{exc.__class__.__name__}{suffix}"
 
 
-def _hfc_is_transient_sidecar_error(exc: BaseException) -> bool:
-    if isinstance(exc, urlerror.HTTPError):
-        return False
-    if isinstance(exc, (ConnectionError, BrokenPipeError, TimeoutError)):
-        return True
-    if isinstance(exc, urlerror.URLError):
-        return isinstance(
-            getattr(exc, "reason", None),
-            (ConnectionError, BrokenPipeError, TimeoutError),
-        )
-    return False
+def _hfc_interaction_connection_refused(exc: BaseException) -> bool:
+    if isinstance(exc, urlerror.URLError) and not isinstance(exc, urlerror.HTTPError):
+        exc = exc.reason
+    return isinstance(exc, ConnectionRefusedError)
 
 
 def _hfc_response_summary(response: Any) -> str:
@@ -8736,7 +8735,7 @@ def _hfc_handle_interaction_select_action(
         except Exception as exc:
             last_error = exc
             if (
-                not _hfc_is_transient_sidecar_error(exc)
+                not _hfc_interaction_connection_refused(exc)
                 or attempt + 1 >= INTERACTION_ACTION_FORWARD_ATTEMPTS
             ):
                 break
@@ -9203,50 +9202,31 @@ def _hfc_switch_model_background_task(adapter: Any, data: Any, action_value: dic
             return
         card, resolved_message_id = resolved
         target_message_id = resolved_message_id or message_id
-        if target_message_id and await _hfc_update_native_command_card(
-            adapter, target_message_id, card
-        ):
-            _hfc_info("background model switch: original card updated")
-            return
+        if target_message_id:
+            updated = await _hfc_update_native_command_card(adapter, target_message_id, card)
+            if updated is not False:
+                return
         chat_id = _hfc_action_chat_id(data)
         if not chat_id:
             _hfc_warn("background model switch: cannot determine chat_id for result card")
             return
-        if not hasattr(adapter, "_feishu_send_with_retry"):
+        send = _hfc_picker_result_sender(adapter)
+        if not callable(send):
             _hfc_warn("background model switch: adapter has no _feishu_send_with_retry")
             return
         metadata = _hfc_action_metadata(data)
         try:
-            await adapter._feishu_send_with_retry(
+            response = await send(
                 chat_id=chat_id,
                 msg_type="interactive",
                 payload=serialize_card_for_delivery(card),
-                reply_to=message_id or None,
+                reply_to=target_message_id or None,
                 metadata=metadata,
             )
-            _hfc_info("background model switch: result card sent")
+            if _hfc_feishu_send_success(response)[0]:
+                _hfc_info("background model switch: result card sent")
         except Exception as exc:
-            _hfc_warn(
-                "background model switch: direct send failed: "
-                f"{_hfc_exception_summary(exc)}"
-            )
-            # Fallback: reuse the well-tested native command result card sender
-            # (it passes metadata correctly and handles reply threading).
-            try:
-                await _hfc_send_native_command_result_card(
-                    adapter,
-                    chat_id=chat_id,
-                    content=str(card.get("elements", [{}])[0].get("content", "") or ""),
-                    reply_to=message_id or None,
-                    metadata=metadata,
-                    context={"command": "model"},
-                )
-                _hfc_info("background model switch: result card sent (fallback)")
-            except Exception as exc2:
-                _hfc_warn(
-                    "background model switch: fallback send failed: "
-                    f"{_hfc_exception_summary(exc2)}"
-                )
+            _hfc_warn(f"background model switch: result send failed: {type(exc).__name__}")
 
     loop = getattr(adapter, "_loop", None)
     submit = getattr(adapter, "_submit_on_loop", None)
@@ -9359,6 +9339,14 @@ def _hfc_resume_result_card(result: Any) -> dict[str, Any]:
     )
 
 
+def _hfc_picker_result_sender(adapter: Any) -> Any:
+    # A lost reply to an SDK send gives us no evidence that a retry is safe.
+    raw_send = getattr(adapter, "_send_raw_message", None)
+    if callable(raw_send):
+        return raw_send
+    return getattr(adapter, "_feishu_send_with_retry", None)
+
+
 def _hfc_resume_picker_background_task(
     adapter: Any,
     data: Any,
@@ -9389,24 +9377,25 @@ def _hfc_resume_picker_background_task(
                 )
 
         message_id = str(item.get("message_id") or "")
-        if message_id and await _hfc_update_native_command_card(
-            adapter, message_id, card
-        ):
-            _hfc_info("background resume: original card updated")
-            return
+        if message_id:
+            updated = await _hfc_update_native_command_card(adapter, message_id, card)
+            if updated is not False:
+                return
         chat_id = prepared["expected_chat_id"] or prepared["chat_id"]
-        if not chat_id or not hasattr(adapter, "_feishu_send_with_retry"):
+        send = _hfc_picker_result_sender(adapter)
+        if not chat_id or not callable(send):
             _hfc_warn("background resume: result card cannot be delivered")
             return
         try:
-            await adapter._feishu_send_with_retry(
+            response = await send(
                 chat_id=chat_id,
                 msg_type="interactive",
                 payload=serialize_card_for_delivery(card),
                 reply_to=message_id or None,
                 metadata=_hfc_action_metadata(data),
             )
-            _hfc_info("background resume: fallback result card sent")
+            if _hfc_feishu_send_success(response)[0]:
+                _hfc_info("background resume: fallback result card sent")
         except Exception as exc:
             _hfc_warn(
                 "background resume: fallback send failed: "
@@ -9442,13 +9431,9 @@ def _hfc_handle_native_resume_action(
     _hfc_info("inline card action received: resume_picker")
     prepared = _hfc_prepare_native_resume_action(adapter, data, action_value)
     if prepared is None:
-        return _hfc_raw_feishu_callback_response(
+        return _hfc_toast_feishu_callback_response(
             adapter,
-            _hfc_command_result_card(
-                title="会话选择已失效",
-                content="请由原发起者重新发送 `/resume`。",
-                template="red",
-            ),
+            "会话选择不可用，请由原发起者重新发送 `/resume`。",
         )
     switching_card = _hfc_command_result_card(
         title="会话恢复中",
@@ -9477,7 +9462,9 @@ def _hfc_build_patch_message_request(message_id: str, content: str) -> Any:
         return None
 
 
-async def _hfc_update_native_command_card(adapter: Any, message_id: str, card: dict[str, Any]) -> bool:
+async def _hfc_update_native_command_card(
+    adapter: Any, message_id: str, card: dict[str, Any],
+) -> bool | None:
     message_id = str(message_id or "").strip()
     if not message_id:
         _hfc_warn("native command card update skipped: missing message_id")
@@ -9486,6 +9473,7 @@ async def _hfc_update_native_command_card(adapter: Any, message_id: str, card: d
     if client is None:
         _hfc_warn("native command card update skipped: Feishu client unavailable")
         return False
+    dispatched = False
     try:
         run_blocking = getattr(adapter, "_run_blocking", None)
         if not callable(run_blocking):
@@ -9510,10 +9498,16 @@ async def _hfc_update_native_command_card(adapter: Any, message_id: str, card: d
             update_call = message_api.update
         message_ref = _hfc_log_reference("message", message_id)
         _hfc_info(f"native command card update attempting: {message_ref}")
+        dispatched = True
         response = await run_blocking(update_call, request)
         success = _hfc_update_response_success(response)
         if not success:
             _hfc_warn(f"native command card update failed: {_hfc_update_response_error(response)}")
+            status = getattr(getattr(response, "raw", None), "status_code", None)
+            code = getattr(response, "code", None)
+            if (isinstance(status, int) and (status in {408, 429} or status >= 500)
+                    or type(code) is not int or code == 0):
+                return None
         else:
             _hfc_info(f"native command card update succeeded: {message_ref}")
         return success
@@ -9523,7 +9517,7 @@ async def _hfc_update_native_command_card(adapter: Any, message_id: str, card: d
             f"{_hfc_exception_summary(exc)} "
             f"{_hfc_log_reference('message', message_id)}"
         )
-        return False
+        return None if dispatched else False
 
 
 def _hfc_is_duplicate_card_action(adapter: Any, data: Any) -> bool:
@@ -10395,26 +10389,35 @@ def note_bot_reply_for_delivered_card(
 
 def _post_json_sync(url: str, payload: dict[str, Any], timeout: float) -> bool:
     try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        try:
-            asyncio.run(_post_json(url, payload, timeout))
-        except Exception:
-            return False
-        return True
+        _run_post_synchronously(_post_json, url, payload, timeout)
+    except Exception:
+        return False
+    return True
 
-    result: dict[str, BaseException | None] = {"error": None}
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _run_post_synchronously(post, url: str, payload: dict[str, Any], timeout: float) -> Any:
+    if _running_loop() is None:
+        return asyncio.run(post(url, payload, timeout))
+
+    result: Future[Any] = Future()
 
     def run_in_thread() -> None:
         try:
-            asyncio.run(_post_json(url, payload, timeout))
+            result.set_result(asyncio.run(post(url, payload, timeout)))
         except BaseException as exc:
-            result["error"] = exc
+            result.set_exception(exc)
 
     thread = threading.Thread(target=run_in_thread, daemon=True)
     thread.start()
     thread.join()
-    return result["error"] is None
+    return result.result()
 
 
 def _post_interaction_event(
@@ -10431,12 +10434,18 @@ def _post_interaction_event(
     """
     loop = local_vars.get("_hfc_loop")
     try:
-        if loop is not None and loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(
-                _post_json_ordered_response(url, payload, timeout),
-                loop,
-            )
-            return future.result(timeout=max(1.0, timeout + 1.0))
+        if loop is not None and loop.is_running() and loop is not _running_loop():
+            post = _post_json_ordered_response(url, payload, timeout)
+            try:
+                future = asyncio.run_coroutine_threadsafe(post, loop)
+            except BaseException:
+                post.close()
+                raise
+            try:
+                return future.result(timeout=max(1.0, timeout + 1.0))
+            except BaseException:
+                future.cancel()
+                raise
         return _post_json_sync_response(url, payload, timeout)
     except Exception:
         return _POST_FAILED
@@ -10524,8 +10533,12 @@ async def _post_json_ordered(
     if lock is None:
         await _post_json(url, payload, timeout)
         return
-    async with lock:
-        await _post_json(url, payload, timeout)
+    try:
+        async with lock:
+            await _post_json(url, payload, timeout)
+    finally:
+        # Failed tasks may keep their traceback after the lock is released.
+        del lock
 
 
 async def _post_json_ordered_response(
@@ -10534,16 +10547,19 @@ async def _post_json_ordered_response(
     lock = _send_lock(url, payload)
     if lock is None:
         return await _post_json_response(url, payload, timeout)
-    async with lock:
-        return await _post_json_response(url, payload, timeout)
+    try:
+        async with lock:
+            return await _post_json_response(url, payload, timeout)
+    finally:
+        del lock
 
 
 def _terminal_delivery_retryable(exc: BaseException) -> bool:
     """Whether a failed terminal POST is worth repeating.
 
-    Only failures that mean "the sidecar never ruled on this request" qualify: transport errors
-    (connection refused, timeout, DNS) and 5xx. A 4xx is a deliberate refusal, so repeating it
-    would fight the admission logic and delay the turn for nothing.
+    Transport errors, a request timeout and unstructured 5xx responses may
+    leave the verdict unknown. Explicit refusal bodies are returned by the
+    transport as values.
 
     Repeating is safe because applying a terminal event twice is idempotent: the sidecar reports
     applied=True for a session that is already terminal, so a request that did land before its
@@ -10551,8 +10567,11 @@ def _terminal_delivery_retryable(exc: BaseException) -> bool:
     """
     if isinstance(exc, urlerror.HTTPError):
         code = exc.code
-        return isinstance(code, int) and 500 <= code < 600
-    return isinstance(exc, (urlerror.URLError, TimeoutError, OSError))
+        return isinstance(code, int) and (code == 408 or 500 <= code < 600)
+    return isinstance(exc, (
+        urlerror.URLError, asyncio.TimeoutError, OSError,
+        aiohttp.ClientConnectionError, aiohttp.ClientPayloadError,
+    ))
 
 
 async def _post_terminal_with_retry(
@@ -10608,10 +10627,15 @@ def _send_lock(url: str, payload: dict[str, Any]) -> asyncio.Lock | None:
 
 async def _post_json(url: str, payload: dict[str, Any], timeout: float) -> None:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = _post_headers(url, body)
+    if parse.urlsplit(url).path.rstrip("/").endswith("/events"):
+        await post_event(url, body, headers, timeout,
+                         trust_env=not _should_bypass_proxy(url), return_payload=False)
+        return
     req = request.Request(
         url,
         data=body,
-        headers=_post_headers(url, body),
+        headers=headers,
         method="POST",
     )
     loop = asyncio.get_running_loop()
@@ -10620,10 +10644,14 @@ async def _post_json(url: str, payload: dict[str, Any], timeout: float) -> None:
 
 async def _post_json_response(url: str, payload: dict[str, Any], timeout: float) -> Any:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = _post_headers(url, body)
+    if parse.urlsplit(url).path.rstrip("/").endswith("/events"):
+        return await post_event(url, body, headers, timeout,
+                                trust_env=not _should_bypass_proxy(url), return_payload=True)
     req = request.Request(
         url,
         data=body,
-        headers=_post_headers(url, body),
+        headers=headers,
         method="POST",
     )
     loop = asyncio.get_running_loop()
@@ -10631,6 +10659,8 @@ async def _post_json_response(url: str, payload: dict[str, Any], timeout: float)
 
 
 def _post_json_sync_response(url: str, payload: dict[str, Any], timeout: float) -> Any:
+    if parse.urlsplit(url).path.rstrip("/").endswith("/events"):
+        return _run_post_synchronously(_post_json_response, url, payload, timeout)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = request.Request(
         url,
@@ -11109,8 +11139,12 @@ _NO_PROXY_OPENER = request.build_opener(request.ProxyHandler({}))
 
 
 def _open_request(req: request.Request, timeout: float) -> None:
-    with _open_sidecar_request(req, timeout) as response:
-        response.read()
+    try:
+        with _open_sidecar_request(req, timeout) as response:
+            response.read()
+    except urlerror.HTTPError as exc:
+        exc.close()
+        raise
 
 
 def _open_json_request(req: request.Request, timeout: float) -> Any:

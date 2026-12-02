@@ -60,15 +60,19 @@ setup/install 通过 Hermes runtime venv 安装，以 `python -I` 验证 package
 
 ## 初始卡片可靠投递
 
-sidecar 为 Feishu create/reply 初始卡片生成同一条逻辑投递稳定、不同 bot/route 隔离的 `delivery_uuid`。仅 429、502、503、504、连接异常和超时会在 Feishu API 边界内重试，最多 3 次；不重试 `/events`，PATCH 更新继续沿用原有独立策略。
+sidecar 为 Feishu create/reply 初始卡片生成同一条逻辑投递稳定、不同 bot/route 隔离的 `delivery_uuid`。408、429、500、502、503、504、连接异常和超时最多尝试 3 次，每次复用原 UUID。此前任何一次消息请求的结果不明时，之后的明确拒绝仍保留 `unknown`。
 
 初始投递对 hook 只暴露三种结果：`delivered` 表示拿到 message id；`not_sent` 表示确定未发送；`unknown` 表示请求可能已被飞书接收但客户端无法确认。异常、日志和 `/health` 不记录 UUID、原始响应正文、chat/message id、URL 或凭据。
 
 已有卡片的 `system.notice` 更新走异步 PATCH。sidecar 在事件已经写入 session 且更新任务已排队时返回 `delivery.outcome=accepted`，表示“已接管并排队”，不伪装成 `delivered`；hook 据此抑制原生灰色提示。独立 notice 的首次 create/reply 仍必须返回 `delivered`、`not_sent` 或 `unknown`。
 
+终态 PATCH 在原消息上进行有限重试，明确且不可重试的拒绝可直接进入一次带稳定 UUID 的补发。PATCH 回执丢失后，只有原消息上的一次更新确认才能排除不确定性。重试结束仍未确认时记录 `unknown`，保留完整终态并停止补发。
+
 `/health.metrics` 使用 `feishu_send_retries` 统计额外 Feishu 尝试，`feishu_send_unknown_outcomes` 统计不确定结果，`notice_native_fallbacks` / `notice_uncertain_warnings` 分别统计 hook 被要求执行原文回退和通用提示的次数；`notice_update_failures` 统计 accepted notice 的异步更新任务在内部重试后仍失败的次数。`last_update_error` 只保留异常类型以及经过白名单校验的 `status_code` / `api_code`，不得包含响应正文、token 或凭据。
 
 ## 普通消息生命周期
+
+`/events` 对请求正文设 10 秒期限，超时关闭连接。等待会话锁和别名迁移共用 30 秒预算。事件取得锁后重新确认别名，再以该 owner 处理、保存回执和写检查点。redirect 确认后继卡已送达后迁移别名，旧会话在拿到自己的锁后收尾。重复终态请求复用原事件 ID 与正文，Hermes 侧的传输、排队和退避共用 75 秒期限。终态已应用后，即使请求在等待上一轮 PATCH 时取消，后台 flush 仍提交最终渲染。应用关闭时取消并等待持有的 flush。
 
 1. `message.started`
    - 创建或定位 session。
@@ -246,9 +250,9 @@ V3.10.0 的 command-card adapter hook 会在运行时包装 runner 的 `_handle_
 1. 只有无参数、Feishu/Lark、session DB 可用且存在可见命名会话时才发送 `resume_picker` / `select_static` 卡片。
 2. 会话先经过 Hermes `_resume_row_visible(...)`；卡片 state 只保存允许的 session id、原事件、original handler 和 5 分钟 expiry。
 3. topic metadata 与 reply anchor 原样传给 Feishu send helper。
-4. 点击后校验 chat、expiry、允许 id 和操作者。私聊不额外比较操作者；群聊/topic 必须匹配发起者 `open_id`。
-5. callback 即时返回“会话恢复中”，后台复制原事件为 `/resume <session_id>` 并调用 original Hermes handler；成功后更新原卡，更新失败最多发送一张 fallback 卡。
-6. 任一前置条件或卡片发送失败都 fail-open 到原生 `/resume` 文本流程；带参数 `/resume` 从不进入 picker。
+4. 点击后校验 chat、expiry、允许 id 和操作者。私聊不额外比较操作者，群聊和 topic 必须匹配原发起者的 `open_id`。
+5. callback 即时返回“会话恢复中”。后台复制原事件为 `/resume <session_id>`，调用 original Hermes handler，再更新原卡。明确未更新时才发送 fallback 卡，支持单次 SDK send 的适配器使用该入口。无效点击以 toast 提示。
+6. 任一前置条件或卡片发送失败都 fail-open 到原生 `/resume` 文本流程，带参数 `/resume` 直接走原生命令。
 
 ## Agent clarify / approval 交互
 

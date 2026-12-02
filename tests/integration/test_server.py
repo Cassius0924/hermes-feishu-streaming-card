@@ -7679,7 +7679,7 @@ async def test_pending_card_notice_does_not_persist_raw_restart_repair_locator(
     first_client = TestClient(TestServer(first_app))
 
     async def no_delayed_retry(*_args, **_kwargs):
-        return False
+        return sidecar_server.CardPatchResult("not_sent")
 
     monkeypatch.setattr(sidecar_server, "_retry_terminal_update", no_delayed_retry)
     await first_client.start_server()
@@ -12542,14 +12542,11 @@ async def test_exhausted_terminal_patch_recovers_once_in_original_topic(
     client, monkeypatch, terminal, data, expected,
 ):
     test_client, feishu_client = client
-    async def exhausted(*args):
-        return False
-    monkeypatch.setattr(sidecar_server, "_retry_terminal_update", exhausted)
     route = {"thread_id": "omt_recovery"}
     await test_client.post("/events", json=event_payload(
         "message.started", 0, {"reply_to_message_id": "om_anchor"}, **route,
     ))
-    feishu_client.update_failures_remaining = 100
+    monkeypatch.setattr(feishu_client, "update_card_message", _definitively_refuse_patch)
     payload = event_payload(terminal, 1, data, **route)
     response = await test_client.post("/events", json=payload)
     assert (await response.json())["applied"] is True
@@ -12573,11 +12570,8 @@ async def test_exhausted_terminal_patch_recovers_once_in_original_topic(
 @pytest.mark.parametrize("outcome", ["not_sent", "unknown"])
 async def test_terminal_recovery_send_failure_is_observable(client, monkeypatch, outcome):
     test_client, feishu_client = client
-    async def exhausted(*args):
-        return False
-    monkeypatch.setattr(sidecar_server, "_retry_terminal_update", exhausted)
     await test_client.post("/events", json=event_payload("message.started", 0))
-    feishu_client.update_failures_remaining = 100
+    monkeypatch.setattr(feishu_client, "update_card_message", _definitively_refuse_patch)
     async def failed_send(*args, **kwargs):
         raise FeishuAPIError("unavailable", retryable=False, outcome=outcome)
     monkeypatch.setattr(feishu_client, "send_card", failed_send)
@@ -12594,20 +12588,21 @@ async def test_terminal_recovery_send_failure_is_observable(client, monkeypatch,
     assert health["diagnostics"]["last_terminal_delivery"]["outcome"] == outcome
 
 
+async def _definitively_refuse_patch(*args, **kwargs):
+    raise FeishuAPIError("fixture patch refused", status_code=404, outcome="not_sent")
+
+
 @pytest.mark.parametrize("patch_fails", [False, True])
 async def test_exact_hook_ownership_keeps_final_answer_after_patch_exhaustion(client, monkeypatch, patch_fails):
     test_client, feishu_client = client
     await test_client.post("/events", json=event_payload("message.started", 0))
-    async def exhausted(*args):
-        return False
     async def post_to_sidecar(_url, payload, _timeout):
         return await (await test_client.post("/events", json=payload)).json()
     async def unexpected_native_send(**kwargs):
         pytest.fail("accepted terminal must not also send native text")
-    monkeypatch.setattr(sidecar_server, "_retry_terminal_update", exhausted)
     monkeypatch.setattr(hook_runtime, "_post_json_ordered_response", post_to_sidecar)
     if patch_fails:
-        feishu_client.update_failures_remaining = 100
+        monkeypatch.setattr(feishu_client, "update_card_message", _definitively_refuse_patch)
     answer = "完整回答" * 500 + "末尾校验"
     token = hook_runtime._HFC_EXACT_COMPLETION_STAGE.set({
         "payload": event_payload("message.completed", 1, {"answer": answer}),
