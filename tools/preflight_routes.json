@@ -5,6 +5,7 @@
       "tests/unit/test_approval_rule_producer.py",
       "tests/unit/test_hook_runtime.py",
       "tests/unit/test_issue_478_model_picker.py",
+      "tests/integration/test_delivery_soak.py",
       "tests/integration/test_server.py",
       "tests/unit/test_legacy_observed_rate.py",
       "tests/integration/test_session_authority_completion.py",
