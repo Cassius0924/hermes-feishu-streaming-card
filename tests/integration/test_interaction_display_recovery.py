@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from hermes_feishu_card import server
 from hermes_feishu_card.bots import RouteResult
+from hermes_feishu_card.delivery import FeishuAPIError
 
 
 @pytest.fixture(autouse=True)
@@ -310,7 +311,7 @@ def test_failed_receipt_proof_changes_with_expiry_reason():
 
 
 @pytest.mark.asyncio
-async def test_failed_receipt_ack_never_refills_owner_after_terminal_recovery(tmp_path, monkeypatch):
+async def test_failed_receipt_ack_never_refills_owner_after_terminal_recovery(tmp_path):
     fake = Client()
     app = make_app(fake, tmp_path)
     async with TestClient(TestServer(app)) as http:
@@ -321,14 +322,11 @@ async def test_failed_receipt_ack_never_refills_owner_after_terminal_recovery(tm
         async def changing_connection(mid, card):
             nonlocal owner_writable
             if mid == owner and not owner_writable:
-                raise OSError("fixture owner unavailable")
+                raise FeishuAPIError("fixture patch refused", status_code=404, outcome="not_sent")
             await original(mid, card)
             if mid == auxiliary:
                 owner_writable = True
         fake.update_card_message = changing_connection
-        async def no_delay(*args, **kwargs):
-            return False
-        monkeypatch.setattr(server, "_retry_terminal_update", no_delay)
         response = await http.post("/events", json=event("message.failed", 2, {"error": "RECOVERED_FINAL"}))
         assert response.status == 200
         for _ in range(100):

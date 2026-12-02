@@ -8,7 +8,7 @@ import pytest
 
 from hermes_feishu_card.delivery import CardDeliveryResult
 from hermes_feishu_card.terminal_delivery import (
-    TerminalDeliveryPlan, TerminalTarget, deliver_terminal,
+    CardPatchResult, TerminalDeliveryPlan, TerminalTarget, deliver_terminal,
 )
 
 
@@ -33,11 +33,11 @@ class Transport:
 
     async def patch(self, plan, *, is_current):
         self.calls.append(("patch", plan))
-        return self.patch_result
+        return CardPatchResult("delivered") if self.patch_result else CardPatchResult("not_sent", True)
 
     async def retry(self, plan, *, is_current):
         self.calls.append(("retry", plan))
-        return self.retry_result
+        return CardPatchResult("delivered" if self.retry_result else "not_sent")
 
     async def recover(self, plan):
         self.calls.append(("recover", plan))
@@ -134,15 +134,15 @@ async def test_generation_change_during_update_does_not_commit(disposition, phas
             if phase == "patch":
                 entered.set()
                 await release.wait()
-                return transport_result
-            return False
+                return CardPatchResult("delivered" if transport_result else "not_sent", not transport_result)
+            return CardPatchResult("not_sent", True)
 
         async def retry(self, plan, *, is_current):
             self.calls.append(("retry", plan))
             assert is_current is current
             entered.set()
             await release.wait()
-            return transport_result
+            return CardPatchResult("delivered" if transport_result else "not_sent")
 
     transport = PausedTransport()
     task = asyncio.create_task(deliver_terminal(plan(disposition), owner, transport, is_current=current))
@@ -195,7 +195,7 @@ async def test_reused_session_key_preserves_accepted_old_turn_delivery():
             self.calls.append(("patch", plan))
             entered.set()
             await release.wait()
-            return is_current()
+            return CardPatchResult("delivered" if is_current() else "not_sent")
 
     transport = PausedPatch()
     task = asyncio.create_task(deliver_terminal(

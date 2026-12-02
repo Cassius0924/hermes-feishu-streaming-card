@@ -24,7 +24,7 @@ from .message_navigation import MessageNavigation, navigation_from_response
 logger = logging.getLogger(__name__)
 
 
-_RETRYABLE_HTTP_STATUSES = {429, 502, 503, 504}
+_RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
 _SEND_MAX_ATTEMPTS = 3
 _SEND_RETRY_DELAYS_SECONDS = (0.4, 1.2)
 _MAX_RETRY_AFTER_SECONDS = 2.0
@@ -556,7 +556,7 @@ class FeishuClient:
                     params=params,
                     json=json_body,
                     headers=headers,
-                    **({"allow_redirects": False} if max_response_bytes is not None else {}),
+                    allow_redirects=False,
                 ) as response:
                     if max_response_bytes is not None and response.status != 200:
                         raise FeishuAPIError("Feishu metadata HTTP failure", status_code=response.status)
@@ -570,13 +570,16 @@ class FeishuClient:
                                 if len(chunks) > max_response_bytes:
                                     raise FeishuAPIError("Feishu metadata response too large", retryable=False)
                             payload = json.loads(chunks)
-                    except (aiohttp.ContentTypeError, json.JSONDecodeError) as exc:
+                    except (aiohttp.ContentTypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                         retryable = response.status in _RETRYABLE_HTTP_STATUSES
                         raise FeishuAPIError(
                             "Feishu API returned non-json response",
                             status_code=response.status,
                             retryable=retryable,
-                            outcome="unknown" if retryable or response.status < 400 else "not_sent",
+                            outcome=(
+                                "unknown" if retryable or not 400 <= response.status < 500
+                                else "not_sent"
+                            ),
                             retry_after_seconds=_retry_after_seconds(
                                 response.headers.get("Retry-After")
                             ),
@@ -590,25 +593,23 @@ class FeishuClient:
                 outcome="unknown",
             ) from exc
 
-        if not isinstance(payload, dict):
-            raise FeishuAPIError(
-                "Feishu API returned non-object response",
-                retryable=False,
-                outcome="unknown",
-            )
-        if response.status >= 400:
+        if response.status >= 300:
             retryable = response.status in _RETRYABLE_HTTP_STATUSES
             raise FeishuAPIError(
                 "Feishu API HTTP failure",
                 status_code=response.status,
-                api_code=_safe_api_code(payload.get("code")),
+                api_code=_safe_api_code(payload.get("code")) if isinstance(payload, dict) else None,
                 retryable=retryable,
-                outcome="unknown" if retryable else "not_sent",
+                outcome="unknown" if retryable or not 400 <= response.status < 500 else "not_sent",
                 retry_after_seconds=_retry_after_seconds(
                     response.headers.get("Retry-After")
                 ),
             )
-        code = payload.get("code")
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if type(code) is not int:
+            raise FeishuAPIError(
+                "Feishu API response missing a valid result code", retryable=False, outcome="unknown",
+            )
         if code != 0:
             raise FeishuAPIError(
                 "Feishu API application failure",

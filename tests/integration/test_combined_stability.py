@@ -336,18 +336,16 @@ async def test_restart_keeps_canonical_turn_distinct_from_transport_message(tmp_
         assert 'CANONICAL_PARTIAL' in http.app[SESSIONS_KEY]['canonical_turn'].answer_text
 
 @pytest.mark.asyncio
-async def test_restart_does_not_refill_original_after_terminal_recovery_send(tmp_path,monkeypatch):
-    from hermes_feishu_card import server
+async def test_restart_does_not_refill_original_after_terminal_recovery_send(tmp_path):
+    from hermes_feishu_card.delivery import FeishuAPIError
     from hermes_feishu_card.session_store import SessionStore
     class Failing(Client):
         fail=True
         async def update_card_message(self,mid,card):
-            if self.fail:raise RuntimeError('fixture failed update')
+            if self.fail:
+                raise FeishuAPIError("fixture patch refused", status_code=404, outcome="not_sent")
             await super().update_card_message(mid,card)
     fake=Failing()
-    monkeypatch.setattr(server,'UPDATE_MAX_ATTEMPTS',1)
-    async def exhausted(*a,**kw):return False
-    monkeypatch.setattr(server,'_retry_terminal_update',exhausted)
     async with TestClient(TestServer(create_app(fake,session_store_directory=tmp_path,card_config={'flush_interval_ms':0}))) as http:
         await http.post('/events',json=event('message.started',0))
         await http.post('/events',json=event('message.completed',1,{'answer':'FINAL_RECOVERY'}))

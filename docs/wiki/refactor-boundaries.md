@@ -5,7 +5,8 @@
 | 职责 | 实现所有者 | 调用方保留什么 |
 | --- | --- | --- |
 | Feishu/CardKit 传输错误、重试与不确定结果字段 | `delivery.FeishuAPIError` | client 与 CardKit 引用同一个错误 class；client 旧公开入口直接重导出，CardKit 不反向导入 client。重试顺序与发送逻辑仍由原 owner 持有 |
-| 终态 PATCH、有限重试、一次补发的顺序 | `terminal_delivery`；结果类型在 `delivery` | server 冻结目标，注入 I/O，核对 generation 后提交回执/通知/检查点 |
+| 终态 PATCH、有限重试、明确未更新后的补发 | `terminal_delivery` | server 冻结目标，注入 I/O，核对 generation 后提交回执、通知和检查点 |
+| `/events` 上传、响应读取与连接释放 | `event_transport` | hook 生成每次请求的签名，终态重试复用同一正文及事件 ID |
 | 事件路由、reply alias、独立通知归属及交互回复位置 | `event_rules` | server 在原锁域读取状态并写入 alias；交互状态、runtime reservation 与直接发卡复用一次 thread/anchor 决策，纯规则不发送消息 |
 | 原生模型结果到 Gateway 的可选速率归属 | `native_rate_scope` / `install.rate_scope` | 冻结并借用原 bound callable，核验源码与实际加载入口；只透传同一 raw result 的 session/turn，未知时隐藏，无执行 registry |
 | 固定 v0.22.6 原生处理与投递后回调来源校验 | `admission_topology_0226` | 只读检查同一源码组及已加载函数、decorator closure 与 aliases；不加载未知模块，不接管原生 lifecycle |

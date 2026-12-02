@@ -495,6 +495,8 @@ async def test_api_error_raises_without_exposing_secret(unused_tcp_port):
 
 
 async def test_http_error_status_raises():
+    attempts = 0
+
     async def tenant_token(request):
         return web.json_response(
             {
@@ -505,6 +507,8 @@ async def test_http_error_status_raises():
             }
         )
     async def failing_send(request):
+        nonlocal attempts
+        attempts += 1
         return web.json_response({"code": 0, "msg": "ok"}, status=500)
 
     app = web.Application()
@@ -528,8 +532,9 @@ async def test_http_error_status_raises():
         await test_client.close()
 
     assert exc_info.value.status_code == 500
-    assert exc_info.value.retryable is False
-    assert exc_info.value.outcome == "not_sent"
+    assert exc_info.value.retryable is True
+    assert exc_info.value.outcome == "unknown"
+    assert attempts == 1
     assert str(exc_info.value) == "Feishu API HTTP failure"
 
 
@@ -583,7 +588,10 @@ async def test_http_error_status_exposes_safe_structured_metadata_only():
 @pytest.mark.parametrize(
     ("status", "expected_retryable", "expected_outcome"),
     [
+        (307, False, "unknown"),
+        (408, True, "unknown"),
         (429, True, "unknown"),
+        (500, True, "unknown"),
         (502, True, "unknown"),
         (503, True, "unknown"),
         (504, True, "unknown"),
@@ -615,12 +623,19 @@ async def test_send_card_delivery_classifies_http_failures(
         return web.json_response(
             {"code": 9499, "msg": "private response body"},
             status=status,
-            headers={"Retry-After": "1.5"},
+            headers={"Retry-After": "1.5", "Location": "/unexpected-redirect"},
         )
+
+    redirects = []
+
+    async def redirected(request):
+        redirects.append(request)
+        return web.json_response({"code": 0, "data": {"message_id": "om_unexpected"}})
 
     app = web.Application()
     app.router.add_post("/auth/v3/tenant_access_token/internal", tenant_token)
     app.router.add_post("/im/v1/messages", failing_send)
+    app.router.add_post("/unexpected-redirect", redirected)
     server = TestServer(app)
     test_client = TestClient(server)
     await test_client.start_server()
@@ -648,6 +663,7 @@ async def test_send_card_delivery_classifies_http_failures(
     assert error.retryable is expected_retryable
     assert error.outcome == expected_outcome
     assert error.retry_count == (2 if expected_retryable else 0)
+    assert not redirects
     assert "private response body" not in str(error)
     assert "oc_private" not in str(error)
 
@@ -1111,3 +1127,18 @@ async def test_smoke_command_update_failure_returns_nonzero(feishu_api, tmp_path
     assert result.returncode != 0
     assert "Feishu API application failure" in result.stderr
     assert "update failed" not in result.stderr
+
+
+@pytest.mark.parametrize("body", [{"msg": "incomplete"}, {"code": False}, {"code": "0"}, []])
+async def test_patch_with_unconfirmed_success_body_has_unknown_outcome(body):
+    async def update(request):
+        return web.json_response(body)
+
+    app = web.Application()
+    app.router.add_patch("/message", update)
+    async with TestServer(app) as endpoint:
+        client = FeishuClient(FeishuClientConfig(__name__, __name__, base_url=str(endpoint.make_url("/"))))
+        with pytest.raises(FeishuAPIError) as raised:
+            await client._request_json("PATCH", "/message", json_body={})
+
+    assert raised.value.outcome == "unknown"

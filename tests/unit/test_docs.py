@@ -205,7 +205,8 @@ def test_maintainer_docs_define_reliable_notice_delivery_contract():
         "api_code",
     ):
         assert marker in combined
-    assert "不重试 `/events`" in combined
+    assert "`interaction.requested` 的 `/events` 请求不重试" in combined
+    assert "重复终态请求复用原事件 ID 与正文" in combined
     assert "原始通知文本" in combined
     assert "不重复原始通知文本" in combined
     assert "⚠️ 一条运行提示的卡片投递结果无法确认，请稍后查看 /hfc status。" in combined
